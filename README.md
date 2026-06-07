@@ -278,6 +278,16 @@ class SwingMPC:
 
 **Receding horizon:** Only the first step of the optimal sequence is executed. At the next frame, the full optimization is re-solved with updated state — making the controller robust to model errors.
 
+**Role in this version:** In v1, the MPC output is used to generate the priority-sorted correction targets in Layer 3 of the feedback report — specifically, the "current → target angle" values shown per joint per phase. The controller computes a constrained optimal correction sequence from the DTW deviation vector, and the first step of that sequence becomes the recommended adjustment. This is a post-hoc analysis pass over the recorded video, not real-time control: the system matrices A/B are manually linearized (A = I, B = −I·dt), meaning the error dynamics model assumes deviations decay linearly under correction. This is a simplification acknowledged as a known limitation.
+
+The practical ceiling of this approach is that the human athlete is the actuator, and humans cannot respond to per-frame correction signals. The MPC output is therefore interpreted as a training recommendation rather than a closed-loop command. Its architectural value in v1 is that it completes the perception → estimation → planning → control pipeline with a mathematically grounded planning layer, directly mirroring the lateral controller role in autonomous driving.
+
+**Path to real closed-loop control (v2+):** Two directions would make MPC functionally meaningful rather than architecturally illustrative:
+
+*Direction 1 — Physical actuator integration.* If the user wears a lightweight assistive exoskeleton at the elbow or shoulder joint, MPC outputs can drive motor torque commands in real time during the swing, physically guiding the joint toward the reference trajectory. This is an active research area in sports rehabilitation. The control frequency (~30 Hz from video) is feasible for low-bandwidth joint assistance. The constraint structure of the MPC formulation (bounded correction magnitude, bounded rate of change) maps directly to actuator torque limits and human comfort constraints. A lower-cost variant replaces the exoskeleton with vibrotactile feedback bands: MPC computes the correction direction, and the band pulses to indicate "raise elbow" or "rotate trunk." Round-trip latency under 50 ms is achievable and within human proprioceptive response range.
+
+*Direction 2 — Session-level planning.* Rather than controlling within a single swing at frame timescale, MPC can operate at training-session timescale — one time step per session instead of per frame. The state vector becomes the session-averaged deviation across joints; the control input becomes the emphasis allocation for the next session (which joint to prioritize). The constraint that only one or two joints should be addressed per session models the cognitive load limit of human learners. This requires no hardware: only historical session data stored across training days. MPC at this timescale is fully executable by a human athlete and produces a structured multi-session correction plan rather than a single-frame signal.
+
 ---
 
 ### 3.5 Video Overlay
@@ -541,11 +551,22 @@ sqlalchemy==2.0.23
 - Requires reasonable video quality; low-light environments reduce MediaPipe detection rate
 
 ### v2 directions
-- System identification from real data to replace manual linearization
-- Reinforcement learning to replace MPC (RL-based motion control research direction)
+
+**Control architecture**
+- System identification from real data to replace manual A/B linearization — fit error dynamics from repeated swing pairs to get a data-driven transition model
+- Session-level MPC: change the time step from video frames to training sessions, enabling multi-session correction planning with cognitive load constraints (see Section 3.4)
+- Vibrotactile feedback integration: drive wrist or elbow band actuators from MPC correction direction output, achieving sub-50ms closed-loop latency without exoskeleton hardware
+- Reinforcement learning to replace MPC as the planning layer — RL-based motion correction is an active research direction and a natural successor once the state/action/reward structure is validated with MPC
+
+**Perception and modeling**
 - Extend to backhand and serve motions
-- Historical comparison and progress curves across multiple sessions
-- Reference trajectory as a biomechanical range (confidence interval) rather than a single curve
+- Reference trajectory as a biomechanical range (confidence interval) rather than a single curve, reducing false positives on stylistically valid deviations
+- Reference trajectory diversity: aggregate from multiple expert sources rather than a single instructional video
+- Left-handed player support via coordinate mirroring
+
+**User-facing**
+- Historical comparison and longitudinal progress curves across sessions
+- Session-level consistency tracking: DTW distance trend over weeks of training
 
 ---
 
