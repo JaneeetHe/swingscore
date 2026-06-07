@@ -1,0 +1,20 @@
+# test files
+test.mp4
+IMG_6028.mov
+output.mp4
+
+# MediaPipe model files
+*.task
+
+# Python virtual environment
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# uploaded videos
+uploads/
+
+# database files
+*.db
