@@ -1,7 +1,7 @@
 # SwingScore — Visual-Based Human Motion State Estimation & Closed-Loop Control System
 
 **Version:** v1.0
-**Project Type:** Personal technical project for Robotics / Control / Autonomous Driving job applications and PhD admissions
+**Project Type:** Personal technical project 
 **Estimated Duration:** 6–8 weeks
 **Core Technologies:** State Estimation (Kalman Filter) · Trajectory Alignment (DTW) · Closed-Loop Control (MPC) · Visual Perception (MediaPipe)
 
