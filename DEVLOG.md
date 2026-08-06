@@ -108,6 +108,56 @@ reached 5, and the exception was captured rather than leaving the task stuck in
 
 ---
 
+## Day 4 — FastAPI Skeleton
+**Status:** Complete
+
+### What was done
+- Built the FastAPI app with lifespan startup (creates uploads/, outputs/, tables)
+- Implemented all three API endpoints plus /health
+- Streamed uploads to disk in 1 MB chunks with a 200 MB cap; partial files are
+  removed on failure so a rejected upload leaves nothing behind
+- Stored uploads under uploads/{task_id}{ext} rather than the client-supplied
+  filename, which is untrusted input
+- CORS configured for the Vite dev server on port 5173
+- Mounted /outputs as static files for overlay video download
+- Verified via /docs: upload returns 201 + task_id, progress query returns
+  pending/queued/0%, premature result returns 409, unknown task returns 404
+
+### Files created
+- `backend/main.py` — FastAPI app and API endpoints
+
+### Bugs hit and fixed
+- `RuntimeError: Form data requires "python-multipart"` — the package is not a
+  transitive dependency of fastapi and must be installed explicitly; symptom is
+  that the server starts fine and only the upload endpoint returns 500
+- `TypeError: 'task_id' is an invalid keyword argument for Task` — the Task
+  primary key column is `id`, not `task_id`. The API field name `task_id` is
+  produced by `to_status_dict()` / `to_result_dict()`, so the DB keeps the
+  conventional `id` while the wire format stays as designed
+
+### Notes
+- Must launch from inside backend/: `uvicorn main:app --reload --port 8000`
+  (imports are `from database import ...`, not package-relative yet)
+- A 500 response body only says "Internal Server Error"; the real traceback is
+  printed in the uvicorn console, not returned to the client
+- /api/result returns 409 while the task is unfinished, 404 only when the task
+  does not exist; the frontend needs this distinction to decide between
+  "keep polling" and "show error"
+- Tasks stay in PENDING after upload — the analysis pipeline is wired in at the
+  TODO in upload_video() once Phase 2 lands
+- fastapi 0.104.0 pins an older starlette that breaks with httpx >= 0.28;
+  pinned httpx==0.27.2 in requirements.txt for Phase 5 integration tests
+
+---
+
+## Day 5 — Phase 1 Milestone
+**Status:** Complete
+
+Milestone criteria met ahead of schedule: `curl upload returns task_id`.
+Backend foundation (FastAPI + database) is done. Next: Phase 2 perception module.
+
+---
+
 ## Day 6 — Perception Module
 **Status:** Code complete, not yet validated on real footage
 

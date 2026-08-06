@@ -1,30 +1,87 @@
+# backend/database.py
+"""Database engine, session factory and FastAPI dependency.
+
+Dev uses SQLite (file on disk), production uses PostgreSQL.
+Switch by setting the SWINGSCORE_DATABASE_URL environment variable, e.g.
+
+    postgresql+psycopg://user:pass@host:5432/swingscore
 """
-Database engine, session factory and the FastAPI session dependency.
 
-This module holds no table definitions — those live in models.py, which imports
-Base from here. Keeping them separate avoids a circular import between
-models.py and main.py.
-"""
+from __future__ import annotations
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import declarative_base, sessionmaker
+import os
+from collections.abc import Iterator
+from pathlib import Path
 
-from config import DATABASE_URL
+from sqlalchemy import create_engine, event
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, sessionmaker
 
-# check_same_thread=False is required because the background pipeline task runs
-# in a different thread from the request that created the session.
-engine = create_engine(
-    DATABASE_URL,
-    connect_args={"check_same_thread": False},
+from models import Base  # use `from .models import Base` once running as a package
+
+# --------------------------------------------------------------------------
+# Engine
+# --------------------------------------------------------------------------
+
+BACKEND_DIR = Path(__file__).resolve().parent
+DEFAULT_SQLITE_PATH = BACKEND_DIR / "swingscore.db"
+
+DATABASE_URL = os.getenv(
+    "SWINGSCORE_DATABASE_URL",
+    f"sqlite:///{DEFAULT_SQLITE_PATH}",
 )
 
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+_is_sqlite = DATABASE_URL.startswith("sqlite")
 
-Base = declarative_base()
+engine: Engine = create_engine(
+    DATABASE_URL,
+    # SQLite blocks cross-thread connections by default; FastAPI's threadpool
+    # and background tasks run handlers off the main thread.
+    connect_args={"check_same_thread": False} if _is_sqlite else {},
+    pool_pre_ping=not _is_sqlite,
+    echo=bool(os.getenv("SWINGSCORE_SQL_ECHO")),
+)
 
 
-def get_db():
-    """FastAPI dependency: yields a session and always closes it."""
+@event.listens_for(Engine, "connect")
+def _set_sqlite_pragmas(dbapi_connection, connection_record) -> None:
+    """Enable WAL + foreign keys on SQLite.
+
+    WAL matters here: the analysis worker writes progress updates while the
+    frontend polls /api/task/{id}, so readers must not block on the writer.
+    """
+    if not _is_sqlite:
+        return
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA journal_mode=WAL")
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.close()
+
+
+SessionLocal = sessionmaker(
+    bind=engine,
+    autoflush=False,
+    autocommit=False,
+    expire_on_commit=False,  # objects stay usable after commit (background tasks)
+)
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+def init_db() -> None:
+    """Create all tables if they do not exist. Safe to call repeatedly."""
+    Base.metadata.create_all(bind=engine)
+
+
+def drop_db() -> None:
+    """Drop all tables. Development only."""
+    Base.metadata.drop_all(bind=engine)
+
+
+def get_db() -> Iterator[Session]:
+    """FastAPI dependency:  db: Session = Depends(get_db)"""
     db = SessionLocal()
     try:
         yield db
@@ -32,8 +89,6 @@ def get_db():
         db.close()
 
 
-def init_db():
-    """Create all tables. Safe to call repeatedly."""
-    import models  # noqa: F401 — registers models on Base.metadata
-
-    Base.metadata.create_all(bind=engine)
+if __name__ == "__main__":
+    init_db()
+    print(f"[ok] tables created at {DATABASE_URL}")
