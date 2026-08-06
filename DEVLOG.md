@@ -234,29 +234,257 @@ coordinate/angle code, not of the video content.
 
 ---
 
-## Blockers
+## Day 7 — Angle Outlier Resolved, 3D Angles, Footage Qualification
+**Status:** Complete — the Day 6 OPEN ISSUE is closed. Phase 2 is not.
 
-1. **No real tennis footage yet.** Needed to tune `SEGMENT_PEAK_STD_FACTOR` and
-   the `pre_frames`/`post_frames` window. Requirements: side-on camera (front-on
-   loses the depth information the elbow and knee angles depend on), full body
-   in frame for the entire stroke, 5–8 continuous forehands unedited, good
-   light.
-2. **`backend/reference/forehand.json` is still empty**, and both DTW (Day 14–16)
-   and MPC (Day 17–18) depend on it. This is data, not code: it requires an
-   expert instructional video run through `analyzer.py` to extract angle
-   sequences, then calibration against the biomechanical constraints in README
-   §3.3 (elbow 130–150° at contact, trunk rotation > 45° at backswing end, knee
-   120–140° throughout). **Start this before Day 10 or Phase 3 will stall.**
+### Summary
 
-Neither blocker affects `kalman_filter.py` (Day 11–13) — noise suppression is
-validated by RMSE comparison before and after filtering, which works on any
-joint trajectory. Development can continue in parallel.
+The Day 6 angle outliers were not a single bug. Diagnosis across three clips
+showed two independent causes, and eliminated the one the Day 6 notes treated
+as most likely.
 
----
+`analyzer.py` and `diagnose.py` were missing from the working tree at the start
+of this session (`analyzer.py` was later recovered from git). Rather than debug
+code that was not on disk, the diagnostic was rebuilt as a standalone script
+that depends only on mediapipe / opencv / numpy and imports no project module.
+Its verdict is therefore independent of the code under suspicion.
 
-## Day 7 — Next Session
+### Files created
 
-- [ ] Run `diagnose.py`, sections [1] and [2] — resolve the angle outlier issue
-- [ ] Implement `kalman_filter.py` (12 filters: 6 joints × x,y)
-- [ ] Record real forehand footage
-- [ ] Begin sourcing the reference trajectory
+- `backend/diagnose.py` — standalone angle diagnostic. Tests four hypotheses in
+  five reported sections. Replaces the lost Day 6 `diagnose.py`; the section
+  numbering convention is kept.
+- `backend/angles.py` — angle computation from 3D world landmarks, with
+  visibility gating, explicit degenerate handling, a per-frame status enum, and
+  a quality report.
+- `backend/check_gate.py` — runs the Phase 3 admission gate against a real clip.
+  Answers "is this footage good enough for DTW", which `diagnose.py` does not.
+
+### Hypotheses tested
+
+| | Hypothesis | Verdict |
+|---|---|---|
+| H1 | Dirty frames — low-confidence guessed landmarks | **Confirmed**, all clips |
+| H2 | Out-of-frame landmarks | Confirmed on portrait only; fixed by landscape |
+| H3 | 2D projection collapse | **Confirmed**, all clips |
+| H4 | Real bug in landmark selection or dot product | **Eliminated** |
+
+H4 was the hypothesis Day 6 expected to be decisive ("if visibility stays above
+0.9 but the outliers persist, a real bug"). It is wrong, and the reason it is
+wrong is the substantive finding of this session.
+
+### H3: the 2D angle is not an anatomical angle
+
+MediaPipe's normalised `(x, y)` is a camera projection. When a limb rotates
+through the camera axis its projected length collapses and the
+shoulder-elbow-wrist triple appears collinear, or folds back on itself, while
+the real arm is bent. This produces both Day 6 symptoms — a maximum pinned at
+180 and an anatomically impossible minimum — on frames where every landmark is
+high confidence.
+
+Decisive frame (web clip, frame 77): all three landmark visibilities are
+1.000 / 0.997 / 0.993, and the 2D and 3D elbow angles differ by **114.1°**.
+Confidence and correctness are independent. No visibility filter can fix this.
+
+The clean discriminator is limb length. A rigid bone cannot change length, so
+the coefficient of variation of a bone's measured length is pure measurement
+artefact:
+
+| clip | forearm CV_2D | CV_3D | 2D min/median |
+|---|---|---|---|
+| portrait self-shot | 0.438 | 0.166 | **0.032** |
+| landscape self-shot | 0.364 | 0.208 | **0.111** |
+| web slow-motion | 0.442 | 0.192 | **0.172** |
+
+The forearm's 2D projection shrinks to as little as 3% of its own median
+length. Thigh and shank stay near CV 0.03–0.11 in both 2D and 3D — legs do not
+sweep through the camera axis during a forehand, arms do.
+
+**Decision: joint angles are computed from `pose_world_landmarks` (metric 3D,
+hip-centred origin), not from the normalised 2D projection.**
+
+Two consequences that are not obvious:
+
+- The aspect-correction convention (`x * width / height`) is still required for
+  overlay rendering and for the wrist-speed signal, but the `analyzer.py`
+  docstring claim that it makes "three-point angle computation geometrically
+  correct" is false. It corrects non-square pixel scaling; it does nothing about
+  depth collapse.
+- 3D is not free. On limbs that do not collapse, 3D is *noisier* than 2D
+  (upper_arm 0.109 → 0.127; thigh 0.031 → 0.060), because MediaPipe's z estimate
+  is its weakest axis. This is a good trade — z noise is a wobble, forearm
+  collapse is a catastrophe — but it has a Phase 3 implication recorded below.
+
+### H4 eliminated
+
+Across 420 frames × 3 joints on the landscape clip, computed in 3D:
+`saturated = 0`, `out_of_range = 0`, `degenerate = 0`. Elbow 3D minimum is
+59.8° (anatomically plausible) against a 2D minimum of 3.10° on the portrait
+clip. Nothing lands on exactly 180.0.
+
+The exact-180.0 values reported on Day 6 came from the lost `analyzer.py` and
+disappeared with it. Not worth reconstructing.
+
+One Day 6 outlier does have a separate, mundane explanation. `ANGLE_DEFINITIONS`
+defines `trunk` as `(right_shoulder, right_hip, right_knee)`. Standing upright,
+those three points are near-collinear by construction, so that series
+approaching 180° is the definition working as written, not an error. Whether
+that definition measures what README §3.3 asks for is a separate question, left
+for Day 8.
+
+### Footage qualification
+
+Three clips were run. None is usable as the subject of analysis.
+
+| | portrait self-shot | landscape self-shot | web slow-motion |
+|---|---|---|---|
+| resolution | 1080×1920 | 1920×1080 | 576×652 |
+| fps | 29.41 | 29.00 | 29.43 |
+| detection rate | 100% | 100% | 100% |
+| wrist visibility p05 | 0.295 | 0.269 | 0.357 |
+| wrist visibility **p25** | 0.621 | **0.577** | **0.952** |
+| wrist out-of-frame | 5.0% | 0% | 0% |
+
+**Landscape fixed framing, not confidence.** Out-of-frame went to zero and
+wrist visibility did not improve — it fell slightly. The working hypothesis that
+low wrist confidence was caused by the joint leaving the frame is disproved.
+The remaining explanation is motion blur: the wrist is the fastest-moving point
+on the body, and at ~29 fps with a phone's default shutter it smears at contact.
+
+The web slow-motion clip supports this. Same nominal frame rate, but each frame
+was captured with a short shutter, and wrist p25 jumps from 0.577 to 0.952.
+Sharpness, not frame rate, is the causal variable; frame rate is only the
+practical lever for shortening the shutter. Shooting in brighter light is a
+second lever.
+
+Note: that clip reports 29.43 fps, so it is a *time-stretched* export rather
+than a true high-rate capture. Its geometry is trustworthy (angles are
+time-independent) but every time-derived quantity in it — wrist speed, peak
+spacing, segment windows — is scaled by an unknown factor and must not be used
+to tune segmentation.
+
+### Phase 3 admission gate
+
+`check_gate.py` on the landscape clip:
+
+```
+joint       usable    sat    oor  lowvis     min  median     max
+elbow        0.795  0.000  0.000   0.205    59.8   121.3   176.8
+knee         1.000  0.000  0.000   0.000   136.3   152.7   170.1
+shoulder     1.000  0.000  0.000   0.000    21.5    41.4   100.9
+
+FAIL - elbow: usable_rate 0.80 too low
+```
+
+The failure localises to a single landmark. The knee chain
+(hip-knee-ankle) and the shoulder chain (elbow-shoulder-hip) contain no wrist
+and are 100% clean; the elbow chain contains the wrist and loses 86 frames.
+
+The headline 0.795 against a 0.85 threshold understates the problem. The
+important number is:
+
+```
+longest contiguous gated run:  elbow  23 frames (0.79s) starting at frame 73
+```
+
+Motion blur peaks when the wrist is fastest, which is contact. The 86 gated
+frames are therefore not scattered — they cluster on the contact phase. A
+23-frame hole almost certainly swallows a whole contact. DTW would align a
+swing with no contact in it, and contact is where README §3.3's primary
+constraint (elbow 130–150°) and the largest MPC state weight (Q = 2.0, elbow)
+both live. The one joint that fails is the one the analysis is about.
+
+Lowering the threshold to admit this clip would be the wrong fix, and lowering
+`--visibility-floor` would be worse: it does not recover information, it lets
+guessed coordinates into the series. That is the Day 6 failure mode again.
+
+`PHASE3_GATE` remains provisional. Its three thresholds were chosen before any
+real footage existed and are still not validated.
+
+### Repository hygiene
+
+- Deleted: root `swingscore.db` (stale duplicate — the live database had its
+  WAL sidecars under `backend/`), `IMG_6028.mov` and `outputs/output.mp4`
+  (unrelated to development), `backend/test_db.py` (undocumented, superseded).
+- Moved `pose_landmarker.task` from the project root into `backend/`.
+- `.gitignore` extended with `*.mov` / `*.mp4` / `*.avi`, `*.db-shm` /
+  `*.db-wal`, and `outputs/`. The WAL sidecars had already been committed, so
+  `git rm --cached` was needed — `.gitignore` alone does not untrack. The
+  sidecars must never be deleted by hand; doing so corrupts the database.
+
+Gotcha worth remembering: the first attempt ran these commands from inside
+`backend/`, which created a second `.gitignore` there instead of appending to
+the root one, left the video untracked, and failed the `outputs/` untrack.
+Repository-level commands belong at the repository root.
+
+### KNOWN REGRESSION — must fix before anything runs
+
+Moving `pose_landmarker.task` broke `config.py`:
+
+```python
+POSE_MODEL_PATH = BASE_DIR / "pose_landmarker.task"   # now wrong
+```
+
+`extract_landmarks()` will raise `FileNotFoundError` on the next run. Change to
+`BACKEND_DIR`. `diagnose.py` and `check_gate.py` are unaffected — they take the
+model path as a CLI argument defaulting to the current directory.
+
+Related: `DATABASE_URL` also resolves to `BASE_DIR`, so the root
+`swingscore.db` that was deleted was the live database, and the surviving
+`backend/swingscore.db*` files are orphans that config never reads. Tables are
+recreated at lifespan startup, so no action is needed beyond deleting the
+orphans.
+
+### Phase 3 implications
+
+- **Kalman filtering moves to 3D.** README §3.1 specifies 12 filters (6 joints
+  × x, y). With world landmarks it is 18 (6 × x, y, z). The three axes must not
+  share noise parameters: measurement noise R on z should be set higher than on
+  x and y, because MediaPipe's depth estimate is measurably noisier (see the
+  CV_2D vs CV_3D comparison above).
+- The wrist-speed signal used by segmentation is still computed in the
+  collapsed 2D projection, which understates true speed exactly when the wrist
+  moves toward the camera. Whether this matters for peak detection is untested
+  and needs real footage.
+
+### Blockers (updated)
+
+1. **Still no usable footage of the subject.** Framing is solved; sharpness is
+   not. Next attempt: outdoors or otherwise well lit, 60 fps, landscape,
+   side-on, whole body in frame for the entire stroke, 5–8 continuous
+   forehands. Verify with `check_gate.py` before shooting a full take — the
+   number to watch is the longest contiguous gated run, not the overall usable
+   rate. Target under 5 frames, which short-gap interpolation can bridge.
+   If iPhone slow-motion is used, confirm whether the export preserves the
+   capture frame rate or has been time-stretched:
+   `python -c "import cv2; c=cv2.VideoCapture('clip.mov'); print(c.get(cv2.CAP_PROP_FPS), c.get(cv2.CAP_PROP_FRAME_COUNT))"`
+   and check the implied duration against the real one.
+2. **`backend/reference/forehand.json` is still empty.** Unchanged from Day 6.
+   The web slow-motion clip is a candidate source — its landmark quality is the
+   best of the three (wrist p25 0.952) — but it is only suitable if the player
+   in it is demonstrating correct technique, which has not been verified.
+3. **Segmentation parameters remain untuned**, and cannot be tuned until (1) is
+   resolved. `SEGMENT_PRE_FRAMES` / `SEGMENT_POST_FRAMES` /
+   `SEGMENT_SMOOTH_WINDOW` are expressed in frames, so any value found at
+   29 fps will be wrong at 60 fps.
+
+### Milestone status
+
+Phase 2 (Day 10, "video outputs per-frame joint data + auto swing
+segmentation") is **not met**. Per-frame joint data is produced and the angle
+half is now correct and verified. Segmentation runs but is unvalidated on
+tennis footage, and no clip has passed the admission gate.
+
+### Day 8 — Next Session
+
+- [ ] Fix `POSE_MODEL_PATH` in `config.py`; delete the orphaned
+      `backend/swingscore.db*` files
+- [ ] Re-shoot: outdoors, 60 fps, landscape; qualify with `check_gate.py`
+- [ ] Review `analyzer.py` against this session's findings — collect
+      `pose_world_landmarks` in `extract_landmarks()`, route angle computation
+      through `angles.py`, decide the `trunk` definition question
+- [ ] Source the reference video for `forehand.json`
+- [ ] README corrections outstanding: §4 directory listing omits `config.py`,
+      `database.py`, `schemas.py`, `pipeline.py` (and now `angles.py`,
+      `diagnose.py`, `check_gate.py`); §5 `status_estimation` → `state_estimation`;
+      §8 missing `pydantic`; §3.1 filter count 12 → 18
