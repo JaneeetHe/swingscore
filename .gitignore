@@ -18,3 +18,14 @@ uploads/
 
 # database files
 *.db
+# Footage - large binaries, not source
+*.mov
+*.mp4
+*.avi
+
+# SQLite WAL sidecars. Never delete these by hand; it corrupts the DB.
+*.db-shm
+*.db-wal
+
+# Generated overlay videos
+outputs/
