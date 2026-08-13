@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import enum
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from sqlalchemy import (
@@ -67,6 +67,10 @@ class TaskStage(str, enum.Enum):
 
     The four stages named in the README (perceiving / filtering / aligning /
     controlling) are the ones shown to the user; the rest are internal.
+
+    Values match config.STAGE_* exactly. config holds the strings the frontend
+    binds to; this enum holds the same strings plus the internal stages that
+    never reach the progress page. If one changes, the other must.
     """
 
     QUEUED = "queued"
@@ -82,17 +86,29 @@ class TaskStage(str, enum.Enum):
 
 # Nominal progress percentage on entering each stage. Within a stage the worker
 # may interpolate (e.g. frame i of N during PERCEIVING).
+#
+# This is the SINGLE source of truth for stage entry progress. pipeline.py used
+# to carry a second, disagreeing set of numbers (it entered FILTERING at 45
+# while this table said 40), which meant the progress bar's meaning depended on
+# which module you read.
+#
+# Perception owns 5..35 because it is by far the longest step — minutes on a 4K
+# clip — and reports sub-progress inside that band.
 STAGE_PROGRESS: dict[TaskStage, int] = {
     TaskStage.QUEUED: 0,
     TaskStage.PERCEIVING: 5,
-    TaskStage.FILTERING: 40,
-    TaskStage.SEGMENTING: 50,
-    TaskStage.ALIGNING: 60,
-    TaskStage.CONTROLLING: 75,
-    TaskStage.RENDERING: 85,
+    TaskStage.SEGMENTING: 35,
+    TaskStage.FILTERING: 45,
+    TaskStage.ALIGNING: 65,
+    TaskStage.CONTROLLING: 85,
+    TaskStage.RENDERING: 92,
     TaskStage.DONE: 100,
     TaskStage.FAILED: 100,
 }
+
+# Upper bound of the perception sub-progress band, so pipeline.py does not need
+# to hardcode where perception ends.
+PERCEIVE_PROGRESS_END = STAGE_PROGRESS[TaskStage.SEGMENTING]
 
 
 def _enum_column(enum_cls: type[enum.Enum]) -> Enum:
@@ -140,6 +156,16 @@ class Task(Base):
     frame_count: Mapped[Optional[int]] = mapped_column(Integer)
     detection_rate: Mapped[Optional[float]] = mapped_column(Float)  # 0.0 - 1.0
 
+    # Everything else perception learns about the clip: source and working
+    # resolution, rotation metadata, interpolated frame count. A JSON blob
+    # rather than a column each, because these are diagnostic values read as a
+    # group and never filtered on — and because rotation in particular is the
+    # kind of field that is worth having in the record when an analysis later
+    # turns out to have been computed on an upside-down video.
+    perception_meta: Mapped[dict[str, Any]] = mapped_column(
+        JSON, default=dict, nullable=False
+    )
+
     # --- video-level results ---
     swing_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     consistency_score: Mapped[Optional[float]] = mapped_column(Float)
@@ -170,7 +196,11 @@ class Task(Base):
 
         if stage is TaskStage.DONE:
             self.status = TaskStatus.COMPLETED
-            self.completed_at = datetime.now()
+            # Timezone-aware: the column is DateTime(timezone=True), and a naive
+            # value written into it is silently reinterpreted as local time on
+            # read, which makes completed_at - created_at wrong by the UTC
+            # offset.
+            self.completed_at = datetime.now(timezone.utc)
         elif stage is TaskStage.FAILED:
             self.status = TaskStatus.FAILED
         elif stage is TaskStage.QUEUED:
@@ -179,6 +209,9 @@ class Task(Base):
             self.status = TaskStatus.PROCESSING
 
     def fail(self, message: str) -> None:
+        """Record a failure. Keeps `stage` at the point of failure is NOT the
+        behaviour here — stage becomes FAILED. Callers that need to know where
+        it failed should include it in the message."""
         self.error_message = message
         self.set_stage(TaskStage.FAILED)
 
@@ -205,6 +238,7 @@ class Task(Base):
                 "fps": self.fps,
                 "frame_count": self.frame_count,
                 "detection_rate": self.detection_rate,
+                **(self.perception_meta or {}),
             },
             "swings": [s.to_dict() for s in self.swings],
             "overlay_video_url": self.overlay_video_url,
@@ -272,10 +306,10 @@ class Swing(Base):
         Call this after assigning the JSON blobs so that sorting/filtering by
         dtw_distance or score does not require loading every trajectory.
         """
-        self.kalman_rmse = self.state_estimation.get("kalman_rmse", self.kalman_rmse)
-        self.dtw_distance = self.error_analysis.get("dtw_distance", self.dtw_distance)
-        self.score_total = self.score.get("total", self.score_total)
-        self.score_level = self.score.get("level", self.score_level)
+        self.kalman_rmse = (self.state_estimation or {}).get("kalman_rmse", self.kalman_rmse)
+        self.dtw_distance = (self.error_analysis or {}).get("dtw_distance", self.dtw_distance)
+        self.score_total = (self.score or {}).get("total", self.score_total)
+        self.score_level = (self.score or {}).get("level", self.score_level)
 
     def to_dict(self) -> dict[str, Any]:
         return {

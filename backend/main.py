@@ -3,14 +3,19 @@
 
 Endpoints
 ---------
-POST /api/upload            accept a video, create a task, return task_id
+POST /api/upload            accept a video, create a task, start analysis
 GET  /api/task/{task_id}    poll processing progress
 GET  /api/result/{task_id}  retrieve the full analysis result
 GET  /health                liveness probe
 
 Run from the backend/ directory:
 
-    uvicorn main:app --reload --port 8000
+    uvicorn main:app --port 8000
+
+Do NOT use --reload while a real analysis is running. The reloader watches
+backend/ and restarts the process on any file change; BackgroundTasks run
+in-process, so a restart silently kills a job mid-flight and the task row is
+left at whatever progress it had reached.
 """
 
 from __future__ import annotations
@@ -19,24 +24,41 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
+import config
+from config import (
+    ALLOWED_VIDEO_EXTENSIONS,
+    MAX_UPLOAD_BYTES,
+    OUTPUT_DIR,
+    STAGE_PERCEIVING,
+    UPLOAD_DIR,
+)
 from database import get_db, init_db
 from models import Task, TaskStatus
+from pipeline import run_pipeline
 
 # --------------------------------------------------------------------------
 # Configuration
+#
+# Paths, extensions and the size cap all come from config.py rather than being
+# redeclared here. They used to be duplicated, which meant config was only
+# nominally the single source of truth — raising MAX_UPLOAD_BYTES in config
+# would have had no effect on the endpoint that enforces it.
 # --------------------------------------------------------------------------
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-UPLOAD_DIR = PROJECT_ROOT / "uploads"
-OUTPUT_DIR = PROJECT_ROOT / "outputs"
-
-ALLOWED_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv"}
-MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB
 CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 CORS_ORIGINS = [
@@ -51,8 +73,10 @@ CORS_ORIGINS = [
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    # config no longer creates directories at import time, so that standalone
+    # diagnostic scripts can read constants from it without side effects.
+    # The application must therefore ask for them explicitly.
+    config.ensure_directories()
     init_db()
     yield
 
@@ -72,7 +96,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Overlay videos are served straight off disk; the result payload points here.
+# StaticFiles validates the directory at mount time, which happens at import,
+# before lifespan runs — so this one mkdir cannot wait for ensure_directories().
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/outputs", StaticFiles(directory=OUTPUT_DIR), name="outputs")
 
@@ -95,7 +120,8 @@ def _save_upload(file: UploadFile, destination: Path) -> int:
                 if written > MAX_UPLOAD_BYTES:
                     raise HTTPException(
                         status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                        detail=f"File exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.",
+                        detail=f"File exceeds the "
+                               f"{MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.",
                     )
                 out.write(chunk)
     except Exception:
@@ -125,16 +151,25 @@ def health() -> dict[str, str]:
 
 @app.post("/api/upload", status_code=status.HTTP_201_CREATED)
 def upload_video(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    perception_only: bool = Query(
+        False,
+        description="Stop after the perception stage and mark the task "
+                    "completed. Filtering, alignment and control are not "
+                    "implemented yet, so a full run necessarily fails at the "
+                    "filtering stage; this returns the perception results "
+                    "instead of discarding minutes of MediaPipe work.",
+    ),
     db: Session = Depends(get_db),
 ) -> dict[str, str]:
-    """Accept a swing video and register an analysis task."""
+    """Accept a swing video, register an analysis task, and start it."""
     extension = Path(file.filename or "").suffix.lower()
-    if extension not in ALLOWED_EXTENSIONS:
+    if extension not in ALLOWED_VIDEO_EXTENSIONS:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Unsupported format '{extension}'. "
-                   f"Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}.",
+                   f"Allowed: {', '.join(sorted(ALLOWED_VIDEO_EXTENSIONS))}.",
         )
 
     task_id = str(uuid.uuid4())
@@ -150,9 +185,14 @@ def upload_video(
     db.add(task)
     db.commit()
 
-    # TODO (Phase 2): enqueue the analysis pipeline here, e.g.
-    #   background_tasks.add_task(run_analysis, task_id)
-    # Until the perception module exists the task stays in PENDING.
+    # Runs after the response is sent, in this same process. run_pipeline is a
+    # sync function, so FastAPI executes it on the threadpool rather than
+    # blocking the event loop.
+    background_tasks.add_task(
+        run_pipeline,
+        task_id,
+        STAGE_PERCEIVING if perception_only else None,
+    )
 
     return {"task_id": task_id}
 

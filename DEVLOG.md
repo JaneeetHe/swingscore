@@ -738,6 +738,102 @@ has ground reaction, hip rotation, weight transfer and full extension; the joint
 angle curves have a different shape, so segmentation windows tuned here will
 need re-tuning on court.
 
+### End-to-end verification — Phase 2 fully delivered
+
+The Day 4 TODO in `upload_video()` was still a comment. The analysis pipeline
+had never been enqueued, which is why tasks sat at `queued / 0` forever and why
+no signature drift had ever surfaced: the code path had not run since Day 5.
+
+Four bugs found, all predating today's analyzer rewrite:
+
+1. **`db.query(Task).filter(Task.task_id == task_id)`** in `pipeline.py`. The PK
+   column is `id`; `task_id` is the wire-format name produced by
+   `to_status_dict()`. Day 4 recorded this exact confusion once already. It
+   appeared TWICE, including inside the `except` block — so any failure raised a
+   second exception that swallowed the first and left the task in PROCESSING,
+   which is precisely what that handler exists to prevent.
+2. **`task.set_result()` does not exist.** `models.py` has `to_result_dict()`
+   for reading but no matching setter, and there is no `result_json` column at
+   all: video-level values live in typed columns on `Task`, per-swing values in
+   `Swing` rows. The call had simply never been reached before.
+3. **`interpolate_missing(frames)`** missing the `fps` argument added when the
+   gap budget moved to seconds.
+4. **Two disagreeing progress tables.** `models.STAGE_PROGRESS` put FILTERING at
+   40; `pipeline.py` entered it at 45. The meaning of the progress bar depended
+   on which file you read. `models.STAGE_PROGRESS` is now the single source and
+   `pipeline.py` calls `task.set_stage()` rather than assigning status/stage by
+   hand.
+
+`main.py` also redeclared `UPLOAD_DIR`, `OUTPUT_DIR`, `ALLOWED_EXTENSIONS` and
+`MAX_UPLOAD_BYTES` locally, so config was only nominally the single source of
+truth — raising the cap in config would not have changed the endpoint that
+enforces it. Now imported from config.
+
+### CORRECTION to Day 7 — the database location
+
+Day 7 recorded that `DATABASE_URL` resolves to `BASE_DIR`, that the root
+`swingscore.db` was therefore the live database, and that the
+`backend/swingscore.db*` files were orphans config never reads. **All three
+statements are wrong.**
+
+`database.py` does not use `config.DATABASE_URL`. It carries its own connection
+string pointing at `backend/`. The files under `backend/` were the live database
+the whole time; the root file that Day 7 deleted was the stale one, and the
+"orphans" deleted on Day 8 were the real thing.
+
+The root problem is that two modules hold different beliefs about where the
+database lives, and nothing forced them to agree. Recorded as design gap 5.
+
+### Schema change
+
+Added `Task.perception_meta` (JSON): source and working resolution, rotation
+metadata, interpolated frame count. A blob rather than a column each, because
+these are diagnostic values read as a group and never filtered on — and because
+rotation in particular is worth having on record when an analysis later turns
+out to have been computed on an upside-down video.
+
+`init_db()` uses `create_all`, which creates tables but does not alter them, so
+the database had to be deleted and rebuilt. Acceptable now; it will not be once
+anything is deployed. **Alembic, or at minimum a hand-written migration step, is
+required before the Railway deploy in Phase 6.**
+
+Also fixed: `set_stage(TaskStage.DONE)` wrote a naive `datetime.now()` into a
+`DateTime(timezone=True)` column. Now UTC-aware. The difference is invisible on
+SQLite, which does not store timezones, but would silently shift `completed_at`
+by the local UTC offset on PostgreSQL.
+
+### Verification
+
+```
+POST /api/upload?perception_only=true  ->  task_id
+GET  /api/task/{id}     -> completed / done / 100
+GET  /api/result/{id}
+```
+
+```
+swing_count      3
+video_meta       fps 57.50, frame_count 635, detection_rate 1.0,
+                 3840x2160 -> 1920x1080, rotation 180, interpolated 0
+swings           [17,170]  peak 75
+                 [286,439] peak 344
+                 [506,634] peak 564
+```
+
+Identical to the command-line `analyzer.py` run, frame for frame. The API path
+and the CLI path agree — the same input produces the same output, which had
+never been checked because the API path had never executed.
+
+Without `perception_only`, the run correctly ends as
+`failed / filtering / [filtering] NotImplementedError:
+kalman_filter.filter_trajectories`. That is also a pass: failing at the one
+unimplemented stage proves every stage before it ran, the same logic as the
+Day 5 milestone.
+
+`peak_frame` is now persisted per swing. Segments are a fixed window either side
+of a peak, so the peak is the only frame in the window whose position carries
+meaning — it is contact. Storing it means Phase 3 does not re-derive it and the
+report can label the contact frame without recomputing the speed signal.
+
 ### New shooting protocol
 
 - **Leave 2 seconds of idle at both ends of the take.** Swing 3 in IMG_7704 was
@@ -789,6 +885,14 @@ need re-tuning on court.
 4. **`trunk` is defined as (right_shoulder, right_hip, right_knee)**, which is
    near-collinear standing upright. Open since Day 7; blocks interpretation of
    MPC state vector output.
+5. **`config.DATABASE_URL` and `database.py` disagree about the database
+   path.** `database.py` carries its own connection string pointing at
+   `backend/` and never reads the config constant. Day 7 and Day 8 each
+   reasoned about which file was live and each got it wrong, in opposite
+   directions. `database.py` should read `config.DATABASE_URL`.
+6. **`create_all` does not migrate.** Adding `Task.perception_meta` required
+   deleting the database. Fine now, impossible after deployment — Alembic or a
+   hand-written migration step is needed before Phase 6.
 
 ### Blockers
 
@@ -812,6 +916,8 @@ need re-tuning on court.
 - [ ] Decide on the phase-aware gate (design gap 1)
 - [ ] Remove or redirect `PHASE3_GATE` / `gate_for_phase3` in `angles.py`
 - [ ] Settle the `trunk` definition question
+- [ ] Point `database.py` at `config.DATABASE_URL` (design gap 5)
+- [ ] Add Alembic before the Phase 6 deploy (design gap 6)
 - [ ] Shoot real tennis footage per the protocol above
 - [ ] Source the reference video for `forehand.json`
 - [ ] Start `kalman_filter.py` — 18 filters (6 joints × x,y,z), per-axis R from
