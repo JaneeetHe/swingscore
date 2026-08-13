@@ -488,3 +488,451 @@ tennis footage, and no clip has passed the admission gate.
       `database.py`, `schemas.py`, `pipeline.py` (and now `angles.py`,
       `diagnose.py`, `check_gate.py`); §5 `status_estimation` → `state_estimation`;
       §8 missing `pydantic`; §3.1 filter count 12 → 18
+
+## Day 8 — Clip Qualification, Occlusion Root Cause, First Passing Footage
+
+**Status:** Complete — Phase 2 milestone met on a proxy clip. Blockers 1 and 2
+remain open.
+
+### Summary
+
+Three things happened, in this order, and the order matters.
+
+First, the parameter system was rebuilt so that no constant silently changes
+meaning when the frame rate does. Second, three clips were disqualified by a
+check that did not exist yesterday, which is why the fourth clip's numbers can
+be trusted. Third, the Day 7 explanation for low wrist confidence turned out to
+be wrong on indoor footage, and the correct explanation changes what the
+admission gate should be asking.
+
+The Day 7 `POSE_MODEL_PATH` regression is fixed.
+
+### Files created
+
+- `backend/check_clip.py` — container and pixel qualification. Runs before any
+  pose model is loaded. Duplicate-frame detection, fps, orientation, duration.
+- `backend/overlay_debug.py` — debug overlay video. Joints coloured by
+  visibility, plus a whole-clip visibility strip with a playhead.
+- `backend/bone_cv.py` — bone-length coefficient of variation, 2D and 3D.
+
+### Files rewritten
+
+- `backend/config.py`
+- `backend/analyzer.py`
+- `backend/check_gate.py`
+
+---
+
+### The seconds convention
+
+Every duration constant is now declared in SECONDS and converted to frames at
+runtime via `frames_from_seconds(seconds, fps)`. Footage moved from ~29 fps to
+~58-60 fps this session, which would have quietly halved the meaning of every
+frame-count parameter.
+
+The concrete bug this prevented: `interpolate_missing` had a hardcoded 5-frame
+gap budget, chosen at 29 fps where it spans 0.17 s. At 60 fps the same 5 frames
+span 0.083 s — NARROWER than the admission gate's 0.10 s allowance. The gate
+would have declared a gap repairable that interpolation could not bridge.
+
+`odd_frames_from_seconds` was added for smoothing windows. An even-length
+moving average shifts the velocity signal by half a frame, which biases every
+detected peak in the same direction — a systematic error, and therefore harder
+to notice than a random one.
+
+The MPC horizon is deliberately left in steps, not seconds, with the reasoning
+recorded in config: in v1 the output is a post-hoc recommendation, so horizon
+length affects how much deviation is absorbed into the first step rather than
+any physical timing. If session-level MPC is built, one step becomes one
+training session and the constant keeps its meaning.
+
+### Kalman noise moved to physical units
+
+The README values (Q=1e-3, R=1e-1) were never checked against data. Read as a
+variance in metres, R=1e-1 implies a measurement standard deviation of 0.32 m —
+32 cm of jitter on a joint. That is not a description of MediaPipe; it is a
+placeholder that survived because nothing had exercised it.
+
+Replaced with `KALMAN_MEASUREMENT_STD_M` (per axis, in metres) and
+`KALMAN_ACCEL_STD_M_S2`. Declaring an acceleration standard deviation makes Q
+frame-rate independent, since Q is built from dt at runtime:
+
+```
+G = [[dt**2 / 2], [dt]]
+Q = G @ G.T * KALMAN_ACCEL_STD_M_S2**2
+R = [[KALMAN_MEASUREMENT_STD_M[axis]**2]]
+```
+
+A raw Q number is not fps-independent: at 60 fps the true per-frame
+displacement halves, so an unchanged Q assumes relatively more process noise
+and smooths less.
+
+z is set to twice xy, so R_z is 4x R_xy. Day 7 derived this from bone-length CV
+roughly doubling when moving 2D to 3D. **A second, independent confirmation
+arrived today** — see the camera-angle section below.
+
+### Other config changes
+
+- `POSE_MODEL_PATH` -> `BACKEND_DIR`. Day 7's known regression, closed.
+- `MIN_LANDMARK_VISIBILITY` split into `VISIBILITY_GATE` (0.5, decides whether
+  an angle is computed) and `VISIBILITY_REPORT_FLAG` (0.7, Layer 1 cosmetic
+  marker). These were conflated; loosening the report flag would have loosened
+  the gate.
+- `MPC_Q_WEIGHTS` from a positional list to a dict keyed by joint name, plus an
+  explicit `MPC_STATE_JOINTS` tuple. The old `[2.0, 1.5, 1.0]` had its meaning
+  only in a comment, so a reordering in `angles.py` would have swapped the
+  weights with no error.
+- Directory creation moved from import time into `ensure_directories()`, called
+  from the `main.py` lifespan hook. config is now a pure constants module that
+  standalone scripts can import without side effects or an opencv dependency.
+- `ANALYSIS_LONG_EDGE_PX = 1920`. Every frame is downscaled before it reaches
+  MediaPipe. Long edge rather than a fixed 1920x1080, because a hardcoded WxH
+  would distort non-16:9 input and distortion propagates into angles.
+
+---
+
+### Clip qualification: duplicate frames
+
+New check. A clip that has been time-stretched, speed-ramped, or frame-rate
+converted reports a plausible container fps while carrying far fewer unique
+moments. The container metadata is fully self-consistent in these cases, so
+`ffprobe` alone cannot catch it.
+
+| clip | container fps | duplicate ratio | effective fps | verdict |
+|---|---|---|---|---|
+| youtubetestvideo1.mp4 | 30.10 | 0.552 | 13.6 | FAIL |
+| IMG_7684.mov | 29.43 | 0.635 | 10.8 | FAIL |
+| IMG_7701.mov | 59.28 | 0.000 | 59.3 | PASS |
+| IMG_7704.mov | 57.50 | 0.000 | 57.5 | PASS |
+
+`IMG_7684.mov` is the Day 7 "web slow-motion" clip under a different filename —
+576x652 at 29.43 fps matches exactly. Worth knowing, because it means no new
+footage was acquired between Day 7 and today's shoot.
+
+Consequences of admitting such a clip: the wrist-speed signal alternates
+between spikes and zeros so peak detection is meaningless; the Kalman velocity
+state is dragged toward zero on every duplicated frame; and any frame-derived
+segmentation parameter tuned on it is wrong. The duplication run lengths on
+youtubetestvideo1 varied (1, 2, 3), so the time sampling is not merely halved
+but UNEVEN.
+
+**Limitation recorded in config:** this ratio cannot distinguish a genuine
+high-speed capture exported with time stretching from a normal clip slowed by
+frame duplication. The former keeps its short shutter and stays sharp. A clip
+that fails here still deserves a human look before being discarded as a
+REFERENCE source, since angles are time-independent. It is disqualifying either
+way for anything time-derived.
+
+`youtubetestvideo1.mp4` was also inspected frame by frame: it is an
+instructional clip in which the coach talks and shadow-swings for ~70 frames
+while holding a ball, then plays one drop-feed forehand. One real stroke, ~14
+unique frames. Not viable as a reference source.
+
+### Debugging detour worth not repeating
+
+`cv2.VideoCapture.isOpened()` returns False for every failure mode and reports
+nothing about which one. A missing file and an undecodable codec are
+indistinguishable. Time was lost pursuing an HEVC hypothesis when the actual
+cause was that the file did not exist yet (an 87 MB import was still in
+progress; iPhone transfers write a temporary name and rename on completion, so
+the target genuinely does not exist mid-copy).
+
+`open_video()` now separates: file missing (with the absolute path printed),
+file empty, and undecodable-with-an-HEVC-hint. `pipeline.py` should surface
+these as distinct `error_message` values — a user whose upload fails deserves
+to know which of the three it was.
+
+Related: Windows Explorer was hiding file extensions, so the filename on screen
+could not be trusted. PowerShell also uses a backtick, not a backslash, for
+line continuation; a pasted multi-line `ffprobe` command failed in a way that
+looked like several unrelated errors.
+
+---
+
+### OPEN ISSUE CLOSED — low wrist confidence is not motion blur
+
+Day 7 concluded that low wrist visibility was caused by motion blur, on the
+grounds that a short-shutter clip scored much better. That conclusion does not
+transfer to indoor footage.
+
+`IMG_7701.mov` (4K, 59.28 fps, indoor): elbow usable 0.874, but 41 consecutive
+gated frames starting at frame 480. Exporting frames from inside the hole
+showed them to be **sharp** — pan edges, face, and fabric texture all crisp, no
+smear anywhere.
+
+The cause is **self-occlusion**. The wrist passes in front of the torso rather
+than the background, and MediaPipe cannot resolve the boundary. It does not
+report a miss: detection rate stayed at 100% and zero frames needed
+interpolation. It returns inferred coordinates carrying a low visibility score.
+This is the Day 6 lesson in a new form — 100% detection does not mean 100%
+usable frames.
+
+**This occlusion is structural, not a shooting defect.** A right-handed forehand
+crosses the body and finishes near the opposite ear, so in any single-camera
+setup the wrist passes behind the torso at some point. Camera placement changes
+WHICH phase is occluded, not whether occlusion happens.
+
+On IMG_7701 the hole began 13 frames (0.22 s) AFTER the speed peak — that is
+the follow-through, not contact. Contact itself was clean, which is the
+opposite of the Day 7 failure where the hole swallowed contact. The current
+gate cannot tell these apart, because it has no notion of phase. Recorded as a
+design gap below.
+
+---
+
+### Camera angle experiment
+
+`IMG_7704.mov` was shot from an oblique (~45 degree) position instead of side-on.
+
+| | IMG_7701 (side-on) | IMG_7704 (oblique) |
+|---|---|---|
+| elbow usable_rate | 0.874 | **1.000** |
+| longest gated run | 41 frames (0.69 s) | **0 frames** |
+| knee / shoulder | 1.000 | 1.000 |
+| saturated / out_of_range | 0.000 | 0.000 |
+
+Occlusion eliminated. But visibility is now saturated at 1.000, so it can no
+longer discriminate between camera setups — hence `bone_cv.py`.
+
+Bone-length CV is a clean instrument: a rigid bone cannot change length, so the
+coefficient of variation of its measured length is pure measurement artefact,
+with no threshold to tune and no dependence on confidence scores.
+
+| bone | 7701 CV_3D | 7704 CV_3D | change |
+|---|---|---|---|
+| forearm | 0.176 | 0.117 | -34% |
+| upper_arm | 0.110 | 0.066 | -40% |
+| thigh (control) | 0.091 | 0.033 | **-64%** |
+| shank (control) | 0.068 | 0.028 | **-59%** |
+
+**The comparison is confounded.** Legs do not sweep through the camera axis
+during a forehand, so their CV reflects only global measurement quality —
+distance, framing, lighting, subject size in frame. The legs improved far more
+than the arms, which means the second shoot's overall setup was substantially
+better and the two variables (angle, setup) were changed together.
+
+Normalising by the control removes the global improvement:
+
+| ratio | 7701 | 7704 |
+|---|---|---|
+| forearm / thigh | 1.93 | **3.55** |
+| forearm / shank | 2.59 | **4.18** |
+| upper_arm / thigh | 1.21 | **2.00** |
+| upper_arm / shank | 1.62 | **2.36** |
+
+All four roughly doubled. The oblique angle pushes more of the swing onto z,
+where MediaPipe is weakest, and visibility is blind to it.
+
+**Decision: use IMG_7704.** What enters the Kalman filter is the absolute value
+(0.117), not the ratio, and the data is genuinely cleaner. But the conclusion is
+"7704's setup at 45 degrees beat 7701's setup at 90 degrees", NOT "45 beats 90".
+Answering the camera-angle question properly requires holding distance,
+height, and lighting fixed and changing only the angle.
+
+Two side findings:
+
+- `upper_arm` 2D min/median rose from 0.330 to 0.755 — the upper arm's 2D
+  projection barely collapses at the new angle. That part IS attributable to
+  the angle.
+- `forearm` 2D min/median is still 0.135, so the forearm still points at the
+  camera at some instant and its projection shrinks to 13.5% of its median.
+  **No camera angle escapes forearm collapse**, which re-confirms the Day 7
+  decision to compute angles in 3D.
+
+The doubled arm/leg ratio is a second, independent line of evidence for the
+2x factor in `KALMAN_MEASUREMENT_STD_M["z"]`, which until now rested only on
+the Day 7 2D-vs-3D comparison.
+
+---
+
+### Peak anomaly: root cause was dirty data, not parameters
+
+IMG_7701 reported three speed peaks, two of them 1.03 s apart against a
+`SEGMENT_MIN_GAP_SECONDS` of 1.00 — a near miss that looked exactly like a
+parameter that needed raising. Peak speeds were 5.32 / 13.03 / 5.19: one peak
+2.5x the others, from the same person swinging three times.
+
+On IMG_7704, with zero gated frames:
+
+| | 7701 (dirty) | 7704 (clean) |
+|---|---|---|
+| peak speeds | 5.32 / **13.03** / 5.19 | 5.66 / 4.45 / 4.34 |
+| peak spacing | **1.03 s** / 4.00 s | 4.68 s / 3.83 s |
+
+The anomalous peak and the near-duplicate spacing both vanished. Peak speeds now
+span 27%, which is a plausible spread for three repetitions.
+
+**No segmentation parameter was changed.** Raising `SEGMENT_MIN_GAP_SECONDS`
+would have suppressed the symptom and left the cause — inferred coordinates
+entering the speed signal — to resurface differently on the next clip.
+
+General lesson: tuning algorithm parameters before validating data quality
+means tuning against noise.
+
+`describe_peaks()` was added to `analyzer.py` for exactly this reason. Segment
+bounds alone cannot reveal a double-count, because a fixed +/-1 s window makes
+two nearby peaks overlap into what looks like one long stretch; peak positions,
+spacing and speed have to be reported directly.
+
+---
+
+### Architecture change: the gate now runs the production path
+
+`check_gate.py` previously called `diagnose.collect`, which reads frames at
+native resolution. The analysis pass downscales to 1920 long edge first, and
+landmark stability is resolution-dependent — so the gate was qualifying a
+pipeline that is not the one being run.
+
+It now goes through `analyzer.extract_landmarks` plus `interpolate_missing`,
+which also means it measures the holes that actually survive interpolation
+rather than the raw ones.
+
+`diagnose.py` keeps its independence: it deliberately imports no project
+module, which is what makes its verdict trustworthy when the project code is
+under suspicion. `check_gate.py` has the opposite job.
+
+### Gate criteria
+
+Added: longest contiguous gated run, in seconds, as a pass/fail criterion
+rather than a printed statistic. On Day 7 the elbow scored 0.795 usable — read
+as "nearly good enough" — while the 86 gated frames clustered into a single
+23-frame run through contact. The rate criterion alone cannot see this.
+
+`GATE_MAX_CONTIGUOUS_GAP_SECONDS = 0.10`, which is 3 frames at 29 fps and 6 at
+60 fps.
+
+Also added `match_joint()`, which resolves gate joint names ("elbow") against
+whatever `angles.py` reports ("right_elbow") by suffix, so a genuine mismatch
+surfaces as a missing joint rather than a silent pass.
+
+### analyzer.py substantive changes
+
+Beyond the constant renames:
+
+- **`pose_world_landmarks` are now collected.** Day 8 to-do item. The full
+  (33, 3) array and (33,) visibility array are stored per frame.
+- **Angle computation deleted from this module.** `ANGLE_DEFINITIONS` and a 2D
+  `compute_angle` existed here AND in `angles.py`. That duplication is what let
+  the 2D version survive after the 3D decision was made. `to_angle_frames()`
+  now adapts and delegates.
+- **Working-resolution resize**, applied before `aspect` is computed — the
+  coordinate convention must be built from the dimensions MediaPipe actually
+  saw. `INTER_AREA`, not the default `INTER_LINEAR`: bilinear 2x downscaling
+  aliases, and the worst aliasing lands on small fast-moving objects, which is
+  exactly the wrist.
+- **Speed signal moved to world 3D.** The 2D projection understates wrist speed
+  exactly when the wrist moves toward the camera. Side benefit: world landmarks
+  are hip-centred, so whole-body translation drops out and footwork does not
+  register as a swing. `SEGMENT_SPEED_SOURCE` allows switching back for
+  comparison.
+- The docstring claim that aspect correction makes three-point angle
+  computation "geometrically correct" was **removed — it is false**. It
+  corrects non-square pixel scaling and does nothing about depth collapse.
+
+---
+
+### Milestone status
+
+**Phase 2 (Day 10) is MET** — on a proxy clip.
+
+`IMG_7704.mov`: 635 frames, 100% detection, 0 gated frames, 0 interpolated,
+all three joint chains `{'ok': 635}`, no saturation, no out-of-range values.
+Elbow 74.8-173.4 (median 127.6), knee 136.6-166.5, shoulder 21.0-100.6 — all
+anatomically plausible. Three swings detected, matching three swings actually
+performed.
+
+**Caveat that must not be lost:** IMG_7704 is an INDOOR PROXY — a frying pan
+swung on the spot, not tennis. It validates the pipeline, the parameter system,
+and the camera-placement approach. It does not close blocker 1. A real forehand
+has ground reaction, hip rotation, weight transfer and full extension; the
+joint angle curves have a different shape, so segmentation windows tuned here
+will need re-tuning on court.
+
+### New shooting protocol items
+
+- **Leave 2 seconds of idle at both ends of the take.** Swing 3 in IMG_7704 was
+  truncated: peak at frame 564, `post` window needs 95 frames, video ends at
+  634 — the follow-through is 0.43 s short. DTW handles unequal lengths, but
+  this is missing data, not a length difference, and it would make the third
+  swing look systematically deviant in the consistency score. Swing 1 came
+  within 17 frames of the same problem at the head.
+- Camera oblique (~45 degrees) rather than side-on, positioned so that
+  occlusion falls on the follow-through rather than contact.
+- Camera at chest-to-shoulder height, angled slightly down.
+- fps dropped to 57.5 indoors — the phone trades frame rate for exposure in low
+  light. Outdoors should return to 60. Because all timing constants are in
+  seconds, no parameter needs changing.
+
+### Repository hygiene
+
+- Deleted `hole_*.jpg`, `orient_check.jpg`, `overlay_debug.mp4`, `speed.csv`.
+- Deleted the orphaned `backend/swingscore.db*` files (Day 7 to-do). The live
+  database is at the project root; `DATABASE_URL` resolves to `BASE_DIR` and
+  never read them.
+- `.gitignore` extended with the debug artefact patterns.
+- Kept `IMG_7701.mov` as the side-on baseline for camera comparisons. Without a
+  baseline the numbers from a new setup cannot be interpreted.
+
+---
+
+### Design gaps recorded, not yet fixed
+
+1. **The gate has no notion of phase.** Occlusion during follow-through and
+   occlusion during contact are treated identically, but contact carries the
+   primary biomechanical constraint (elbow 130-150 deg) and the largest MPC
+   state weight. A phase-aware gate would use the detected speed peak as a
+   contact anchor and apply a strict limit inside a contact window with a
+   looser advisory limit elsewhere. Sketched constants:
+   `GATE_CONTACT_WINDOW_SECONDS = 0.25`,
+   `GATE_MAX_CONTIGUOUS_GAP_OUTSIDE_SECONDS = 0.50`.
+2. **The speed signal does not gate on visibility.** `compute_wrist_speed`
+   checks only `detected`, which is always True. On IMG_7704 this is moot (zero
+   gated frames), but on any clip with occlusion the inferred coordinates enter
+   the differencing. This caused the 13.03 phantom peak on IMG_7701 and will
+   recur on court footage, where occlusion is structural.
+3. **`PHASE3_GATE` / `gate_for_phase3` in `angles.py` are now superseded** by
+   the config constants. They are no longer called. Either delete them or make
+   them read from config — two sources of truth for the same thresholds will
+   drift.
+4. `angles.py` defines `trunk` as (right_shoulder, right_hip, right_knee),
+   which is near-collinear standing upright. Unresolved from Day 7; blocks
+   interpretation of MPC state vector output.
+
+### Blockers (updated)
+
+1. **Still no real tennis footage.** Framing, sharpness, occlusion and clip
+   qualification are all solved — on an indoor proxy. The shooting protocol is
+   now specific enough to execute: outdoors, 60 fps, landscape, oblique ~45
+   degrees, chest height, 5-8 continuous forehands, 2 s idle at both ends.
+   Qualify with `check_clip.py` then `check_gate.py` before shooting a full
+   take.
+2. **`backend/reference/forehand.json` is still empty.** Unchanged since Day 6.
+   Both candidate source clips failed the duplicate-frame check. Note that
+   angles are time-independent, so a time-stretched clip is not automatically
+   disqualified as a reference source — but neither candidate has been verified
+   to demonstrate correct technique, which is the harder requirement. **DTW
+   cannot run without this**, so it blocks Phase 3 as hard as blocker 1.
+3. Segmentation parameters are still untuned. They now produce correct results
+   on IMG_7704, but that is a proxy clip; the values remain the Day 6 placeholders
+   converted to seconds.
+
+### Day 9 — Next Session
+
+- [ ] Add visibility gating to `compute_wrist_speed` (design gap 2) — needed
+      before any court footage, where occlusion is structural
+- [ ] Decide on the phase-aware gate (design gap 1)
+- [ ] Remove or redirect `PHASE3_GATE` / `gate_for_phase3` in `angles.py`
+- [ ] Settle the `trunk` definition question
+- [ ] Shoot real tennis footage per the protocol above
+- [ ] Source the reference video for `forehand.json`
+- [ ] Start `kalman_filter.py` — 18 filters (6 joints x x,y,z), per-axis R
+      built from `KALMAN_MEASUREMENT_STD_M`, Q built from
+      `KALMAN_ACCEL_STD_M_S2` and dt. This does NOT depend on the reference
+      trajectory, so it can proceed while blocker 2 is open.
+- [ ] README corrections outstanding: section 4 directory listing omits
+      `config.py`, `database.py`, `schemas.py`, `pipeline.py`, `angles.py`,
+      `diagnose.py`, `check_gate.py`, and now `check_clip.py`,
+      `overlay_debug.py`, `bone_cv.py`; section 5 `status_estimation` ->
+      `state_estimation`; section 8 missing `pydantic`; section 3.1 filter
+      count 12 -> 18; section 3.2 code sample still shows the hand-written peak
+      loop and frame-count parameters

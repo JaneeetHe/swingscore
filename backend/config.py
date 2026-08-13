@@ -4,6 +4,27 @@ Central configuration for SwingScore.
 All filesystem paths are resolved as absolute paths from this file's location,
 so the project behaves identically on Windows (development) and Linux (Railway).
 All tunable algorithm constants live here — do not hardcode them in modules.
+
+This module is CONSTANTS ONLY. It imports nothing beyond pathlib and performs
+no filesystem side effects at import time, so standalone diagnostic scripts
+(diagnose.py, check_clip.py, check_gate.py) can read thresholds from it
+without pulling in opencv or creating directories. Helper functions that need
+opencv belong in analyzer.py.
+
+TIMING CONVENTION
+    Every duration is declared in SECONDS, never in frames. Frame counts are
+    derived at runtime via frames_from_seconds(). Footage is now shot at
+    60 fps while every earlier measurement was taken at ~29 fps; any constant
+    stored as a frame count silently changes meaning when fps changes.
+
+UNIT CONVENTION
+    Joint angles are computed from pose_world_landmarks — metric, hip-centred,
+    in METRES. The normalised 2D projection is retained only for overlay
+    rendering and for the aspect-correction convention. See Day 7 of
+    DEVLOG.md: the 2D projection collapses when a limb rotates through the
+    camera axis (forearm length drops to 3% of its median), producing
+    anatomically impossible angles on frames where every landmark reports
+    >0.99 visibility. Confidence and correctness are independent.
 """
 
 from pathlib import Path
@@ -20,18 +41,52 @@ UPLOAD_DIR = BASE_DIR / "uploads"
 OUTPUT_DIR = BASE_DIR / "outputs"
 REFERENCE_DIR = BACKEND_DIR / "reference"
 
-POSE_MODEL_PATH = BASE_DIR / "pose_landmarker.task"
+# The model file lives beside the code, not at the project root. It was moved
+# into backend/ during the Day 7 repository cleanup; this constant was the
+# known regression left behind by that move.
+POSE_MODEL_PATH = BACKEND_DIR / "pose_landmarker.task"
 REFERENCE_FOREHAND_PATH = REFERENCE_DIR / "forehand.json"
 
-# Created at import time so no module has to worry about missing directories.
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-REFERENCE_DIR.mkdir(parents=True, exist_ok=True)
+
+def ensure_directories() -> None:
+    """
+    Create the runtime directories.
+
+    Deliberately NOT executed at import time — see the module docstring.
+    main.py calls this once from the lifespan startup hook, which is where
+    directory creation already happened anyway.
+    """
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    REFERENCE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# --------------------------------------------------------------------------
+# Timing helpers
+# --------------------------------------------------------------------------
+
+def frames_from_seconds(seconds: float, fps: float, minimum: int = 1) -> int:
+    """Convert a duration in seconds to a frame count for a given clip fps."""
+    return max(minimum, int(round(seconds * fps)))
+
+
+def odd_frames_from_seconds(seconds: float, fps: float, minimum: int = 3) -> int:
+    """
+    Same, but forced odd — moving-average and Savitzky-Golay windows must be
+    odd to stay phase-centred. An even window shifts the velocity signal by
+    half a frame, which biases every detected peak in the same direction.
+    """
+    n = frames_from_seconds(seconds, fps, minimum=minimum)
+    return n if n % 2 == 1 else n + 1
+
 
 # --------------------------------------------------------------------------
 # Database
 # --------------------------------------------------------------------------
 
+# Resolves to the project root, which is where the live database has always
+# been. The backend/swingscore.db* files are orphans from a mistaken cleanup
+# and are never read by this config — delete them.
 DATABASE_URL = f"sqlite:///{BASE_DIR / 'swingscore.db'}"
 
 # --------------------------------------------------------------------------
@@ -41,11 +96,79 @@ DATABASE_URL = f"sqlite:///{BASE_DIR / 'swingscore.db'}"
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv"}
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB
 
+# Measured: 4K60 HEVC from an iPhone runs ~6.7 MB/s, so a 60-second take of
+# 5-8 forehands is ~400 MB and would be rejected by the cap above. Shooting
+# at 1080p60 instead lands near 100 MB. Since the analysis pass downscales to
+# 1080p anyway (see ANALYSIS_LONG_EDGE_PX), 4K buys almost nothing here.
+
+# --------------------------------------------------------------------------
+# Working resolution
+#
+# Every frame is resized to this long edge before it reaches MediaPipe, and
+# the Phase 3 gate MUST run at the same size. Landmark stability is
+# resolution-dependent, so a gate result obtained at 4K does not transfer to
+# a 1080p analysis pass.
+#
+# Resizing does not affect any tuned parameter: stored coordinates are
+# normalised (x * width / height, y unchanged), so they are already
+# resolution-independent, and world landmarks are metric. Kalman noise values
+# therefore do not need retuning when this changes.
+#
+# The resize itself lives in analyzer.py (it needs opencv). Two details there
+# are not optional: use INTER_AREA rather than the default INTER_LINEAR,
+# because bilinear 2x downscaling aliases and the worst aliasing lands on
+# small fast-moving objects — which is exactly the wrist; and round both
+# dimensions to even numbers, because odd sizes break some encoders when the
+# overlay video is written back out.
+# --------------------------------------------------------------------------
+
+# Long edge, not a fixed WxH — a hardcoded 1920x1080 would distort non-16:9
+# input, and distortion propagates straight into the angle computation.
+ANALYSIS_LONG_EDGE_PX = 1920
+
+# Downscale only. A 720p upload is never upscaled: interpolation adds no
+# information, and it changes the noise characteristics the filter sees.
+ANALYSIS_ALLOW_UPSCALE = False
+
+# The overlay video is rendered at the working resolution too, so analysis and
+# output stay consistent and a 4K upload does not produce a 4K download.
+
+# --------------------------------------------------------------------------
+# Clip qualification
+#
+# Container and pixel checks that run before any pose model is loaded. Cheap,
+# and they catch failure modes no visibility threshold can see.
+# --------------------------------------------------------------------------
+
+# Duplicate-frame detection.
+#
+# A clip that has been time-stretched, speed-ramped, or frame-rate converted
+# reports a plausible container fps while carrying far fewer unique moments.
+# Two clips have already failed this: a downloaded instructional clip at 55%
+# duplicates (~13.6 fps effective against a claimed 30.1), and IMG_7684 at
+# 63.5% (~10.8 effective against 29.4). IMG_7701 measured 0.000.
+#
+# Note this ratio cannot distinguish a genuine high-speed capture exported
+# with time stretching from a normal clip slowed by frame duplication. The
+# two have very different consequences — the former keeps its short shutter
+# and stays sharp — so a clip that fails here still deserves a human look
+# before being discarded as a REFERENCE source. It is disqualifying either
+# way for anything time-derived.
+DUPLICATE_FRAME_MEAN_ABS_DIFF = 0.6
+MAX_DUPLICATE_FRAME_RATIO = 0.05
+
+MIN_CLIP_FPS = 24.0
+TARGET_CLIP_FPS = 60.0
+MIN_CLIP_DURATION_SECONDS = 2.0
+
 # --------------------------------------------------------------------------
 # Perception (MediaPipe)
 # --------------------------------------------------------------------------
 
-# The 6 joints tracked by the Kalman filter bank (6 joints x 2 axes = 12 filters).
+# The 6 joints carried through the pipeline.
+#
+# Filter count: 6 joints x 3 axes (x, y, z) = 18 Kalman filters, not the 12
+# stated in README section 3.1 — that figure predates world landmarks.
 TRACKED_JOINTS = [
     "right_shoulder",
     "right_elbow",
@@ -65,35 +188,189 @@ LANDMARK_INDICES = {
     "right_ankle": 28,
 }
 
-# Frames with visibility below this are flagged in Layer 1 of the report.
-MIN_LANDMARK_VISIBILITY = 0.5
+# VIDEO running mode carries tracking state between frames and is visibly
+# steadier on fast motion than treating each frame independently.
+MEDIAPIPE_RUNNING_MODE = "VIDEO"
+
+# Two DIFFERENT thresholds that used to be conflated into one constant.
+#
+# GATE: below this the frame's angle is not computed and the frame is excluded
+# from the DTW input. Lowering this does not recover information — it admits
+# guessed coordinates into the series, which is the Day 6 failure mode.
+#
+# REPORT: below this the frame is merely marked in Layer 1 so the user can see
+# where tracking was weak. Cosmetic, so it can be looser with no effect on the
+# analysis.
+VISIBILITY_GATE = 0.5
+VISIBILITY_REPORT_FLAG = 0.7
+
+# Short tracking gaps are linearly interpolated and flagged
+# (interpolated=True, visibility=0.0) so Layer 1 can distinguish them from
+# real observations. Longer gaps are genuine tracking losses, left alone
+# rather than invented.
+#
+# Declared in seconds. The previous hardcoded 5 frames was chosen at 29 fps,
+# where it spans 0.17 s; at 60 fps the same 5 frames span only 0.083 s, which
+# is NARROWER than the gate below allows — the gate would call a gap
+# repairable that interpolation could not actually bridge.
+MAX_INTERPOLATION_GAP_SECONDS = 0.10
+
+# --------------------------------------------------------------------------
+# Phase 3 admission gate
+#
+# Answers "is this clip good enough to run DTW on". PROVISIONAL — chosen
+# before any qualifying footage existed, and no clip has yet passed.
+# --------------------------------------------------------------------------
+
+# Fraction of frames with a usable angle, per joint.
+GATE_MIN_USABLE_RATE = 0.85
+
+# The number that actually matters, and which the usable-rate criterion misses.
+#
+# On the landscape test clip the elbow scored 0.795 usable — a near miss on
+# the rate — but the 86 gated frames were not scattered. Motion blur peaks
+# when the wrist is fastest, which is contact, so they clustered there: one
+# contiguous run of 23 frames (0.79 s). A hole that long swallows an entire
+# contact phase. DTW would then align a swing containing no contact, and
+# contact is where README section 3.3's primary constraint (elbow 130-150 deg)
+# and the largest MPC state weight both live.
+#
+# In seconds for the usual reason: 5 frames is 0.17 s at 29 fps but 0.083 s at
+# 60 fps, so a frame-based criterion silently tightens when the shooting
+# protocol changes. At 60 fps this threshold is 6 frames.
+GATE_MAX_CONTIGUOUS_GAP_SECONDS = 0.10
+
+# Joints that must pass. The knee chain (hip-knee-ankle) and shoulder chain
+# (elbow-shoulder-hip) contain no wrist and have measured 100% clean; the
+# elbow chain contains the wrist and is the only one that has ever failed. It
+# is also the joint the analysis is about.
+GATE_REQUIRED_JOINTS = ("elbow", "knee", "shoulder")
+
+# Anatomical plausibility bounds. A value outside these means the landmark
+# triple was degenerate, not that the athlete is unusual.
+ANGLE_VALID_RANGE_DEG = (5.0, 180.0)
+ELBOW_PLAUSIBLE_MIN_DEG = 30.0  # maximum human elbow flexion is ~30-40 deg
 
 # --------------------------------------------------------------------------
 # State estimation (Kalman filter)
+#
+# Constant-velocity model per axis: state [position, velocity].
+#
+# Noise is declared in PHYSICAL units rather than as bare covariance numbers,
+# for two reasons.
+#
+# 1. The README values (Q=1e-3, R=1e-1) are guesses never checked against
+#    data. Read as a variance in metres, R=1e-1 implies a measurement standard
+#    deviation of 0.32 m — 32 cm of jitter on a joint. That is not a plausible
+#    description of MediaPipe.
+#
+# 2. Declaring an acceleration standard deviation makes Q FRAME-RATE
+#    INDEPENDENT. Q is built from dt at runtime, so one constant behaves
+#    correctly at 29 fps and 60 fps. A raw Q number does not: at 60 fps the
+#    true per-frame displacement halves, so an unchanged Q assumes relatively
+#    more process noise and therefore smooths less.
+#
+# Build per axis at runtime, with dt = 1 / fps:
+#     G = [[dt**2 / 2], [dt]]
+#     Q = G @ G.T * KALMAN_ACCEL_STD_M_S2**2
+#     R = [[KALMAN_MEASUREMENT_STD_M[axis]**2]]
 # --------------------------------------------------------------------------
 
-KALMAN_PROCESS_NOISE = 1e-3      # Q
-KALMAN_MEASUREMENT_NOISE = 1e-1  # R
+# Unmodelled acceleration the filter should tolerate. Primary smoothing knob:
+# higher tracks faster and smooths less. Wrist acceleration through contact is
+# far higher than this, so expect to raise it, or to split it per joint, once
+# the Day 13 RMSE comparison exists.
+KALMAN_ACCEL_STD_M_S2 = 20.0
+
+# Per-axis measurement noise. The three axes MUST NOT share a value.
+#
+# MediaPipe's depth estimate is its weakest axis, measured rather than
+# assumed: on limbs that do not sweep through the camera axis, moving from 2D
+# to 3D roughly doubled the bone-length coefficient of variation (thigh
+# 0.031 -> 0.060, upper arm 0.109 -> 0.127). R is a variance, so a doubled
+# standard deviation is a quadrupled R. Hence z = 2 * xy.
+#
+# This is the accepted cost of the 3D switch: z noise is a wobble, forearm
+# projection collapse is a catastrophe.
+KALMAN_MEASUREMENT_STD_M = {
+    "x": 0.03,
+    "y": 0.03,
+    "z": 0.06,
+}
+
+# Initial state covariance, per axis: [position, velocity].
+KALMAN_INITIAL_COVARIANCE = [0.10, 1.0]
 
 # --------------------------------------------------------------------------
 # Swing segmentation
+#
+# All windows in seconds. Frame counts are derived per clip.
 # --------------------------------------------------------------------------
 
-SEGMENT_PRE_FRAMES = 30          # frames kept before the velocity peak
-SEGMENT_POST_FRAMES = 50         # frames kept after the velocity peak
-SEGMENT_SMOOTH_WINDOW = 5        # moving-average window on the velocity signal
-SEGMENT_PEAK_STD_FACTOR = 1.5    # threshold = mean + factor * std
-SEGMENT_MIN_GAP_SECONDS = 1.0    # minimum separation between two swings
+# Which coordinates the wrist-speed signal is computed from.
+#
+# "world_3d" is the correct choice now that world landmarks are collected: the
+# 2D projection understates true wrist speed exactly when the wrist moves
+# toward the camera, which is precisely the moment peak detection needs to
+# see. "projected_2d" is kept only so the two can be compared on IMG_7701 —
+# the difference has never been measured.
+SEGMENT_SPEED_SOURCE = "world_3d"  # "world_3d" | "projected_2d"
+
+SEGMENT_PRE_SECONDS = 1.00        # window kept before the velocity peak
+SEGMENT_POST_SECONDS = 1.65       # window kept after the velocity peak
+SEGMENT_SMOOTH_SECONDS = 0.17     # moving-average window on the speed signal
+SEGMENT_MIN_GAP_SECONDS = 1.00    # minimum separation between two peaks
+
+# Adaptive peak threshold: mean + factor * std of the speed signal, so the
+# same code works across shooting distances and resolutions. Note it scales
+# with the whole signal, so it does NOT protect against a clip where the
+# subject is mostly walking and gesturing — those local maxima are found just
+# as happily. Clip content is a qualification problem, not a threshold one.
+SEGMENT_PEAK_STD_FACTOR = 1.5
+
+# UNVALIDATED. Every value above is a placeholder converted from the original
+# frame counts at 29 fps (30 pre / 50 post / 5 smooth). IMG_7701 is the first
+# clip with a trustworthy time axis, so it is the first clip on which these
+# can be tuned at all.
 
 # --------------------------------------------------------------------------
 # Control (MPC)
 # --------------------------------------------------------------------------
 
-MPC_HORIZON = 10                 # N, prediction horizon in frames
-MPC_Q_WEIGHTS = [2.0, 1.5, 1.0]  # state cost: elbow, knee, trunk
+# The MPC state vector, in order. Declared explicitly because the weights
+# below used to be a bare positional list whose meaning lived only in a
+# comment — a reordering in angles.py would have swapped the weights silently.
+#
+# UNRESOLVED: angles.py defines "trunk" as (right_shoulder, right_hip,
+# right_knee). Standing upright those three points are near-collinear by
+# construction, so that series sits near 180 deg — the definition working as
+# written, not a bug, but almost certainly not what README section 3.3 means
+# by trunk rotation. check_gate.py meanwhile reports a "shoulder" chain
+# (elbow-shoulder-hip). Settle which belongs in the state vector before any
+# MPC output is interpreted.
+MPC_STATE_JOINTS = ("elbow", "knee", "trunk")
+
+# State cost, keyed by joint name so it cannot desynchronise from the order.
+# Elbow carries the largest weight because contact elbow angle is the primary
+# biomechanical constraint.
+MPC_Q_WEIGHTS = {
+    "elbow": 2.0,
+    "knee": 1.5,
+    "trunk": 1.0,
+}
+
 MPC_R_WEIGHT = 0.1               # control cost
+MPC_HORIZON = 10                 # N, prediction horizon in steps
 MPC_MAX_CORRECTION_DEG = 15.0    # |u_k| bound
 MPC_MAX_RATE_DEG = 5.0           # |du_k| bound
+
+# The horizon is in STEPS, not seconds, unlike every other duration here. In
+# v1 the MPC runs one step per frame, so 10 steps is 0.33 s at 30 fps and
+# 0.17 s at 60 fps. That is tolerable only because the v1 output is a
+# post-hoc training recommendation rather than a real-time command: horizon
+# length affects how much deviation is absorbed into the first step, not any
+# physical timing. If session-level MPC (README section 3.4, Direction 2) is
+# built, one step becomes one training session and this keeps its meaning.
 
 # --------------------------------------------------------------------------
 # Pipeline stages (must stay in sync with the frontend progress page)
