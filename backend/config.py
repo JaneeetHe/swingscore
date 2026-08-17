@@ -165,10 +165,15 @@ MIN_CLIP_DURATION_SECONDS = 2.0
 # Perception (MediaPipe)
 # --------------------------------------------------------------------------
 
-# The 6 joints carried through the pipeline.
+# The 8 joints carried through the pipeline.
 #
-# Filter count: 6 joints x 3 axes (x, y, z) = 18 Kalman filters, not the 12
-# stated in README section 3.1 — that figure predates world landmarks.
+# Filter count: 8 joints x 3 axes (x, y, z) = 24 Kalman filters. Not the 12
+# stated in README section 3.1 (predates world landmarks) nor the 18 recorded
+# earlier (predates left_shoulder/left_hip). left_shoulder and left_hip were
+# added so trunk rotation could be computed as a genuine four-point, two-line
+# measurement (shoulder line vs hip line) rather than the old three-point
+# (shoulder, hip, knee) angle, which is near-collinear standing upright and
+# measures torso LEAN, not ROTATION. See angles.compute_trunk_rotation.
 TRACKED_JOINTS = [
     "right_shoulder",
     "right_elbow",
@@ -176,6 +181,8 @@ TRACKED_JOINTS = [
     "right_hip",
     "right_knee",
     "right_ankle",
+    "left_shoulder",
+    "left_hip",
 ]
 
 # MediaPipe landmark indices for the joints above.
@@ -186,6 +193,8 @@ LANDMARK_INDICES = {
     "right_hip": 24,
     "right_knee": 26,
     "right_ankle": 28,
+    "left_shoulder": 11,
+    "left_hip": 23,
 }
 
 # VIDEO running mode carries tracking state between frames and is visibly

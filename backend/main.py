@@ -18,8 +18,17 @@ in-process, so a restart silently kills a job mid-flight and the task row is
 left at whatever progress it had reached.
 """
 
+
 from __future__ import annotations
 
+import os
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+
+# --- 原本 main.py 已有的 import 从这里开始，顺序不变 ---
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path

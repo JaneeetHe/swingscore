@@ -64,6 +64,7 @@ from config import (
     SEGMENT_SMOOTH_SECONDS,
     SEGMENT_SPEED_SOURCE,
     TRACKED_JOINTS,
+    VISIBILITY_GATE,
     VISIBILITY_REPORT_FLAG,
     frames_from_seconds,
     odd_frames_from_seconds,
@@ -400,6 +401,21 @@ def compute_wrist_speed(frames: List[dict], fps: float,
     source="projected_2d" reproduces the old behaviour so the two can be
     compared on real footage. The difference has never been measured.
 
+    VISIBILITY GATING (closes DEVLOG Day 8 design gap 2):
+    A frame's position is trusted only if it is a genuine observation with
+    joint visibility >= VISIBILITY_GATE, or a short interpolated fill
+    (interpolated=True — already bounded by MAX_INTERPOLATION_GAP_SECONDS and
+    left untouched here). `detected=True` alone is not enough: self-occlusion
+    makes MediaPipe return a confident detection carrying an inferred,
+    low-visibility coordinate rather than reporting a miss. Letting that
+    coordinate into the differencing produced a phantom speed peak on
+    IMG_7701 (13.03 vs two genuine peaks around 5) — 2.5x the real signal,
+    from the same swing repeated. Untrusted frames become NaN here; a NaN
+    position poisons both the diff into it and the diff out of it, which
+    widens the resulting zero-notch by one extra frame on each side. That is
+    an accepted cost — a short flat notch in the speed signal is a much
+    smaller failure mode than a fabricated peak.
+
     Returns an array of len(frames); entry 0 is 0. Speed is divided by dt so
     the magnitude is comparable across frame rates rather than shrinking as
     fps rises.
@@ -411,17 +427,24 @@ def compute_wrist_speed(frames: List[dict], fps: float,
     if n == 0:
         return np.zeros(0)
 
+    def _trusted(f: dict, vis: float) -> bool:
+        return f["interpolated"] or vis >= VISIBILITY_GATE
+
     if source == "world_3d":
         idx = LANDMARK_INDICES[joint]
         positions = np.full((n, 3), np.nan)
         for i, f in enumerate(frames):
-            if f["detected"] and f["world"] is not None:
-                positions[i] = f["world"][idx]
+            if f["detected"] and f["world"] is not None and f["visibility"] is not None:
+                vis = float(f["visibility"][idx])
+                if _trusted(f, vis):
+                    positions[i] = f["world"][idx]
     else:
         positions = np.full((n, 2), np.nan)
         for i, f in enumerate(frames):
             if f["detected"] and f["joints"]:
-                positions[i] = (f["joints"][joint]["x"], f["joints"][joint]["y"])
+                vis = f["joints"][joint]["visibility"]
+                if _trusted(f, vis):
+                    positions[i] = (f["joints"][joint]["x"], f["joints"][joint]["y"])
 
     dt = 1.0 / fps if fps else 1.0
     diffs = np.diff(positions, axis=0)

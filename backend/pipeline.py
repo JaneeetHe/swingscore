@@ -23,7 +23,8 @@ Pass stop_after=TaskStage.PERCEIVING to complete with perception-only results.
 
 import traceback
 from typing import Optional
-
+import numpy as np
+import concurrent.futures
 from database import SessionLocal
 from models import (
     PERCEIVE_PROGRESS_END,
@@ -107,33 +108,150 @@ def _stage_filtering(raw_frames, fps):
     z is higher than on x and y.
 
     Returns: (filtered_frames, rmse)
-    TODO: implement in kalman_filter.py
     """
-    raise NotImplementedError("kalman_filter.filter_trajectories")
+    import kalman_filter
+
+    return kalman_filter.filter_trajectories(raw_frames, fps)
 
 
-def _stage_aligning(filtered_frames, segments):
+def _stage_aligning(filtered_frames, segments, side="right"):
     """
     Per-swing joint angle computation + DTW alignment against the reference.
 
-    BLOCKED: backend/reference/forehand.json is still empty. DTW has nothing to
-    align against, so this stage cannot be implemented before a reference
-    trajectory exists.
+    For each swing this computes BOTH the raw-vs-filtered angle trajectories
+    (state_estimation, Layer 1) and the DTW deviation against the reference
+    (error_analysis, Layer 2) from the same underlying angle-series pass, to
+    avoid recomputing angles twice.
 
-    Returns: list of per-swing error analysis dicts
-    TODO: implement in trajectory_aligner.py
+    Requires backend/reference/forehand.json to exist — raises
+    FileNotFoundError (via trajectory_aligner.load_reference) if it does not.
+    That is the correct failure mode while DEVLOG blocker 2 is open, not a
+    bug: it fails for the real reason instead of a generic NotImplementedError.
+
+    Returns: list of (state_estimation_dict, error_analysis_dict) tuples,
+    one per segment, in segment order.
     """
-    raise NotImplementedError("trajectory_aligner.align_trajectories")
+    import kalman_filter
+    import trajectory_aligner
+
+    reference = trajectory_aligner.load_reference()
+
+    results = []
+    for start, end in segments:
+        raw_series = trajectory_aligner.raw_angle_series(
+            filtered_frames, start, end, side=side
+        )
+        filtered_series = trajectory_aligner.filtered_angle_series(
+            filtered_frames, start, end, side=side
+        )
+        rmse_by_joint = kalman_filter.swing_rmse(filtered_frames, start, end)
+        mean_rmse = (
+            float(np.mean(list(rmse_by_joint.values()))) if rmse_by_joint else None
+        )
+
+        state_estimation = {
+            "raw_trajectories": raw_series,
+            "filtered_trajectories": filtered_series,
+            "kalman_rmse": mean_rmse,
+            "kalman_rmse_by_joint": rmse_by_joint,
+        }
+
+        alignment = trajectory_aligner.align_trajectories(filtered_series, reference)
+        error_analysis = {
+            "dtw_distance": alignment["distance"],
+            "deviation_curve": alignment["deviation_curve"],
+            "max_deviation": alignment["max_deviation"],
+            "alignment_path": alignment["path"],
+            "joints_used": alignment["joints_used"],
+            "joints_excluded": alignment["joints_excluded"],
+        }
+
+        results.append((state_estimation, error_analysis))
+
+    return results
 
 
-def _stage_controlling(error_analyses):
+def _solve_with_timeout(mpc, current_error, timeout_seconds=10.0):
+    """
+    Wall-clock timeout around a single MPC solve.
+
+    Does NOT use ThreadPoolExecutor as a context manager: `with ... as ex:`
+    calls ex.__exit__() -> ex.shutdown(wait=True) on exit, which blocks until
+    the submitted thread finishes — including a thread that is genuinely
+    hung, which defeats the entire point of the timeout. shutdown(wait=False)
+    lets a hung thread leak (harmless: it dies with the process) instead of
+    blocking the caller forever.
+    """
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = ex.submit(mpc.solve_dict, current_error)
+    try:
+        result = future.result(timeout=timeout_seconds)
+    except concurrent.futures.TimeoutError:
+        ex.shutdown(wait=False)
+        raise TimeoutError(
+            f"MPC solve exceeded {timeout_seconds}s for error={current_error}. "
+            "This should be numerically impossible for a 3-joint, 10-step "
+            "problem (independently verified in isolation) — if this "
+            "fires, it points to an environment-level issue (likely a "
+            "BLAS/threading deadlock specific to running scipy inside a "
+            "background thread) rather than the optimisation itself. "
+            "Check that main.py's single-threaded BLAS env vars are set "
+            "before any other import."
+        )
+    else:
+        ex.shutdown(wait=False)
+        return result
+
+
+def _stage_controlling(error_analyses, fps, side="right"):
     """
     MPC correction target generation, one solve per swing.
 
-    Returns: list of per-swing control output dicts
-    TODO: implement in mpc_controller.py
+    current_error is the MEAN deviation per joint across the full aligned
+    path, not the deviation at a single contact frame. README section 3.4
+    literally says "current_error: joint angle deviation at CURRENT FRAME",
+    which implies a single instant (presumably contact) — but no phase
+    segmentation exists yet (DEVLOG design gap 1 is still open), so there is
+    no principled way to pick "the contact-aligned path step" over any other
+    step yet. The mean is a documented v1 simplification: once phase
+    segmentation exists, this should change to the deviation at the path
+    step aligned to the swing's peak_frame.
+
+    Returns: list of control output dicts, one per swing, in the same order
+    as error_analyses.
     """
-    raise NotImplementedError("mpc_controller.SwingMPC.solve")
+    import mpc_controller
+
+    mpc = mpc_controller.SwingMPC(dt=1.0 / fps if fps else 1.0 / 30)
+    outputs = []
+    for error in error_analyses:
+        curve = error["deviation_curve"]
+        current_error = {
+            joint: float(np.mean(values)) if values else 0.0
+            for joint, values in curve.items()
+        }
+        # A joint in MPC_STATE_JOINTS that DTW excluded (joints_excluded —
+        # e.g. missing from the reference series) defaults to zero error
+        # rather than raising: a correct v1 recommendation for the OTHER
+        # joints is more useful than no recommendation at all.
+        for joint in mpc.joints:
+            current_error.setdefault(joint, 0.0)
+
+        correction = _solve_with_timeout(mpc, current_error)
+        outputs.append({
+            "mpc_targets": {
+                joint: {
+                    "current_deviation": current_error[joint],
+                    "recommended_correction": correction[joint],
+                }
+                for joint in mpc.joints
+            },
+            "priority": sorted(
+                mpc.joints, key=lambda j: abs(current_error[j]), reverse=True
+            ),
+            "predicted_improvement": {},
+        })
+    return outputs
 
 
 # --------------------------------------------------------------------------
@@ -256,24 +374,25 @@ def run_pipeline(task_id: str, stop_after: Optional[str] = None):
 
         # --- Stage 3: trajectory alignment ---------------------------------
         _enter(db, task, TaskStage.ALIGNING)
-        error_analyses = _stage_aligning(filtered_frames, segments)
+        aligned = _stage_aligning(filtered_frames, segments)
+        state_estimations = [s for s, _ in aligned]
+        error_analyses = [e for _, e in aligned]
 
         # --- Stage 4: control planning -------------------------------------
         _enter(db, task, TaskStage.CONTROLLING)
-        control_outputs = _stage_controlling(error_analyses)
+        control_outputs = _stage_controlling(error_analyses, meta["fps"])
 
         # --- Assemble ------------------------------------------------------
-        # Per-swing payloads are written onto the Swing rows created during
-        # perception, then sync_denormalised_fields() mirrors the queryable
-        # values (kalman_rmse, dtw_distance, score) out of the JSON blobs.
-        #
-        # _stage_filtering currently returns whole-clip data rather than a
-        # per-swing list, so state_estimation is left for the Phase 3 work that
-        # will decide that shape. Writing an empty dict here would look like a
-        # successful write of nothing.
-        for swing, error, control in zip(
-            task.swings, error_analyses, control_outputs
+        swings = (
+            db.query(Swing)
+            .filter(Swing.task_id == task.id)
+            .order_by(Swing.swing_index)
+            .all()
+        )
+        for swing, state, error, control in zip(
+            swings, state_estimations, error_analyses, control_outputs
         ):
+            swing.state_estimation = state
             swing.error_analysis = error
             swing.control_output = control
             swing.sync_denormalised_fields()

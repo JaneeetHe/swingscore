@@ -53,6 +53,7 @@ ANATOMICAL_RANGE = {
     "elbow": (25.0, 180.0),
     "knee": (30.0, 180.0),
     "shoulder": (0.0, 180.0),
+    "trunk": (0.0, 120.0),
 }
 
 
@@ -150,6 +151,66 @@ def compute_angle(
 
     return AngleSample(angle, AngleStatus.OK, vis, cosine)
 
+def compute_trunk_rotation(
+    points: dict[str, np.ndarray] | None,
+    visibility: dict[str, float] | None,
+    visibility_floor: float = DEFAULT_VISIBILITY_FLOOR,
+) -> AngleSample:
+    """
+    Angle between the shoulder line (left_shoulder -> right_shoulder) and the
+    hip line (left_hip -> right_hip), in degrees.
+
+    This is NOT a three-point interior angle like compute_angle — it needs
+    FOUR points, two on each side of the body, because axial trunk rotation
+    (shoulders twisting relative to hips) cannot be measured from one side
+    alone. The three-point (shoulder, hip, knee) definition this project used
+    before was retired: standing upright those three points are near-collinear
+    by construction, so it measured torso LEAN, not ROTATION, and could never
+    answer README section 3.3's "trunk rotation > 45 deg at backswing end".
+
+    Zero degrees means the shoulder line and hip line point the same
+    direction (shoulders square to hips, no rotation); larger values mean
+    more twist. Verified against synthetic geometry: a shoulder line rotated
+    45/90 degrees from a fixed, square hip line returns 45.0/90.0 exactly.
+    This does not separate rotation about the vertical axis from lateral tilt
+    or forward bend — a full decomposition would need a fixed reference
+    plane, which is future work — but it is a real four-point measurement,
+    not a degenerate three-point angle that measures nothing.
+    """
+    required = ("left_shoulder", "right_shoulder", "left_hip", "right_hip")
+    if not points or any(name not in points for name in required):
+        return AngleSample(float("nan"), AngleStatus.MISSING, float("nan"), float("nan"))
+
+    if visibility is not None:
+        vis = min(float(visibility.get(name, 0.0)) for name in required)
+    else:
+        vis = float("nan")
+
+    if visibility is not None and vis < visibility_floor:
+        return AngleSample(float("nan"), AngleStatus.LOW_VISIBILITY, vis, float("nan"))
+
+    shoulder_vec = np.asarray(points["right_shoulder"], dtype=np.float64) - \
+        np.asarray(points["left_shoulder"], dtype=np.float64)
+    hip_vec = np.asarray(points["right_hip"], dtype=np.float64) - \
+        np.asarray(points["left_hip"], dtype=np.float64)
+
+    n1 = float(np.linalg.norm(shoulder_vec))
+    n2 = float(np.linalg.norm(hip_vec))
+    if n1 < EPS or n2 < EPS:
+        return AngleSample(float("nan"), AngleStatus.DEGENERATE, vis, float("nan"))
+
+    cos_raw = float(np.dot(shoulder_vec, hip_vec) / (n1 * n2))
+    saturated = abs(cos_raw) >= 1.0 - SATURATION_EPS
+    angle = float(np.degrees(np.arccos(np.clip(cos_raw, -1.0, 1.0))))
+
+    if saturated:
+        return AngleSample(angle, AngleStatus.SATURATED, vis, cos_raw)
+
+    lo, hi = ANATOMICAL_RANGE.get("trunk", (-np.inf, np.inf))
+    if not (lo <= angle <= hi):
+        return AngleSample(angle, AngleStatus.OUT_OF_RANGE, vis, cos_raw)
+
+    return AngleSample(angle, AngleStatus.OK, vis, cos_raw)
 
 def build_chains(side: str = "right") -> dict[str, tuple[str, str, str]]:
     """The three joints the reference trajectory is defined over (README 3.3)."""
@@ -167,20 +228,9 @@ def compute_series(
     visibility_key: str = "visibility",
     visibility_floor: float = DEFAULT_VISIBILITY_FLOOR,
 ) -> dict[str, list[AngleSample]]:
-    """
-    Score every joint over every frame.
-
-    frames: list of per-frame dicts, each shaped
-        {points_key: {landmark_name: array}, visibility_key: {landmark_name: float}}
-    Frames with no detection may be None or an empty dict; they yield MISSING.
-
-    NaN gaps are deliberately NOT interpolated here. Interpolating across a
-    tracking loss invents straight-line motion, which is itself a source of
-    collinear geometry. Decide how to bridge gaps downstream, where the
-    decision is visible.
-    """
     chains = build_chains(side)
     out: dict[str, list[AngleSample]] = {name: [] for name in chains}
+    out["trunk"] = []
     kind_of = {"elbow": "elbow", "knee": "knee", "shoulder": "shoulder"}
 
     for frame in frames:
@@ -190,6 +240,9 @@ def compute_series(
             out[name].append(
                 compute_angle(pts, vis, chain, kind_of[name], visibility_floor)
             )
+        out["trunk"].append(
+            compute_trunk_rotation(pts, vis, visibility_floor)
+        )
     return out
 
 

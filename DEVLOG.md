@@ -874,17 +874,22 @@ report can label the contact frame without recomputing the speed signal.
    advisory limit elsewhere. Sketched constants:
    `GATE_CONTACT_WINDOW_SECONDS = 0.25`,
    `GATE_MAX_CONTIGUOUS_GAP_OUTSIDE_SECONDS = 0.50`.
-2. **The speed signal does not gate on visibility.** `compute_wrist_speed`
-   checks only `detected`, which is always True. On IMG_7704 this is moot (zero
-   gated frames), but on any clip with occlusion the inferred coordinates enter
-   the differencing. This caused the 13.03 phantom peak on IMG_7701 and will
-   recur on court footage, where occlusion is structural.
+2. ~~**The speed signal does not gate on visibility.**~~ **Closed Day 9** — see
+   the Day 9 entry. `compute_wrist_speed` checked only `detected`, which is
+   always True. On IMG_7704 this was moot (zero gated frames), but on any clip
+   with occlusion the inferred coordinates entered the differencing. This
+   caused the 13.03 phantom peak on IMG_7701 and would have recurred on court
+   footage, where occlusion is structural.
 3. **`PHASE3_GATE` / `gate_for_phase3` in `angles.py` are superseded** by the
    config constants and are no longer called. Either delete them or make them
    read from config — two sources of truth for the same thresholds will drift.
-4. **`trunk` is defined as (right_shoulder, right_hip, right_knee)**, which is
+4. ~~**`trunk` is defined as (right_shoulder, right_hip, right_knee)**, which is
    near-collinear standing upright. Open since Day 7; blocks interpretation of
-   MPC state vector output.
+   MPC state vector output.~~ **Closed Day 10** — see the Day 10 entry.
+   Redefined as the angle between the shoulder line and the hip line (four
+   points: both shoulders, both hips), which required expanding the Kalman
+   filter bank to track `left_shoulder` / `left_hip` in addition to the right
+   side.
 5. **`config.DATABASE_URL` and `database.py` disagree about the database
    path.** `database.py` carries its own connection string pointing at
    `backend/` and never reads the config constant. Day 7 and Day 8 each
@@ -896,44 +901,532 @@ report can label the contact frame without recomputing the speed signal.
 
 ### Blockers
 
-1. **Still no real tennis footage.** Framing, sharpness, occlusion and clip
-   qualification are all solved — on an indoor proxy. The shooting protocol
-   above is now specific enough to execute.
+1. **Still no real tennis footage.** *(Resolved Day 9 — see below.)* Framing,
+   sharpness, occlusion and clip qualification are all solved — on an indoor
+   proxy. The shooting protocol above is now specific enough to execute.
 2. **`backend/reference/forehand.json` is still empty.** Unchanged since Day 6.
    Both candidate source clips failed the duplicate-frame check. Angles are
    time-independent, so a time-stretched clip is not automatically disqualified
    as a reference source — but neither candidate has been verified to
    demonstrate correct technique, which is the harder requirement. **DTW cannot
    run without this**, so it blocks Phase 3 as hard as blocker 1.
+   **Day 10 update:** a clearly-flagged synthetic placeholder
+   (`synthetic_placeholder: true`, with a loud warning printed on every load)
+   was generated so the rest of the pipeline could be built and exercised
+   end-to-end without waiting on this. That is a testing convenience, not a
+   resolution — every DTW distance, deviation curve, and MPC correction
+   produced so far is numerically meaningless until a real, verified reference
+   swing replaces it.
 3. **Segmentation parameters are still untuned.** They produce correct results
    on IMG_7704, but that is a proxy clip; the values remain the Day 6
    placeholders converted to seconds.
 
 ### Day 9 — Next Session
 
-- [ ] Add visibility gating to `compute_wrist_speed` (design gap 2) — needed
-      before any court footage, where occlusion is structural
+- [x] Add visibility gating to `compute_wrist_speed` (design gap 2) — needed
+      before any court footage, where occlusion is structural. **Done Day 9,
+      regression-clean on IMG_7718 (which has no low-visibility frames to
+      exercise it); not yet verified against footage with real occlusion.**
 - [ ] Decide on the phase-aware gate (design gap 1)
 - [ ] Remove or redirect `PHASE3_GATE` / `gate_for_phase3` in `angles.py`
-- [ ] Settle the `trunk` definition question
+- [x] Settle the `trunk` definition question — **Done Day 10**, see the Day 10
+      entry and the closed design gap 4 above.
 - [ ] Point `database.py` at `config.DATABASE_URL` (design gap 5)
 - [ ] Add Alembic before the Phase 6 deploy (design gap 6)
-- [ ] Shoot real tennis footage per the protocol above
-- [ ] Source the reference video for `forehand.json`
-- [ ] Start `kalman_filter.py` — 18 filters (6 joints × x,y,z), per-axis R from
-      `KALMAN_MEASUREMENT_STD_M`, Q from `KALMAN_ACCEL_STD_M_S2` and dt. Does
-      NOT depend on the reference trajectory, so it can proceed while blocker 2
-      is open.
+- [x] Shoot real tennis footage per the protocol above — **`IMG_7718.mov`,
+      Day 9.**
+- [ ] Source the reference video for `forehand.json` — still open; a
+      synthetic placeholder was added Day 10 to unblock everything downstream,
+      see blocker 2 above and the Day 10 entry.
+- [x] Start `kalman_filter.py` — **Done Day 10**, expanded to 24 filters (8
+      joints × x,y,z, not the 18 planned here) once the trunk redefinition
+      required tracking `left_shoulder` / `left_hip` too. Per-axis R from
+      `KALMAN_MEASUREMENT_STD_M`, Q from `KALMAN_ACCEL_STD_M_S2` and dt, as
+      planned.
 
 ### README corrections outstanding *(live list — supersedes earlier copies)*
 
-- §3.1 filter count 12 → 18
+- §3.1 filter count 12 → 24 (18 was itself already stale — see the Day 10
+  entry for why the joint count grew again after the trunk redefinition)
 - §3.2 code sample still shows the hand-written peak loop and frame-count
   parameters
+- §3.3 / appendix DTW sample code calls `dtw_ndim.best_path(paths)`, which
+  does not exist in `dtaidistance==2.4.0` — confirmed by installing the pinned
+  version and inspecting `dir(dtw_ndim)` vs `dir(dtw)`. The correct call is
+  `dtw.best_path(paths)`. See the Day 10 entry.
+- §3.4 MPC sample code declares a rate constraint (`MPC_MAX_RATE_DEG`) in its
+  docstring/comments but never actually implements it in the
+  `scipy.optimize.minimize` call. See the Day 10 entry.
 - §4 directory listing omits `config.py`, `database.py`, `schemas.py`,
   `pipeline.py`, `angles.py`, `diagnose.py`, `check_gate.py`, `check_clip.py`,
-  `overlay_debug.py`, `bone_cv.py`
+  `overlay_debug.py`, `bone_cv.py`, `kalman_filter.py`, `mpc_controller.py`,
+  `trajectory_aligner.py`
 - §5 result JSON says `status_estimation`; `schemas.py` uses
   `state_estimation`. README must match or the frontend will bind to the wrong
   field.
 - §8 dependency list is missing `pydantic`
+
+---
+
+## Day 9 — Design Gap 2 Closed, First Real Tennis Footage Passes Phase 2
+**Status:** Complete — Phase 2 (Day 10) milestone now met on real tennis
+footage, not just a proxy clip. Blocker 1 from Day 8 is resolved.
+
+### Summary
+
+Two things happened this session: `compute_wrist_speed` was fixed to gate on
+landmark visibility (design gap 2, open since Day 8), and the first real
+tennis clip — `IMG_7718.mov` — was qualified and run through the full
+perception pipeline.
+
+### Design gap 2 closed: visibility gating in `compute_wrist_speed`
+
+Before this fix, the wrist-speed signal only checked
+`frames[i]["detected"]`, which self-occlusion frames satisfy — MediaPipe
+returns a confident detection carrying an inferred, low-visibility coordinate
+rather than reporting a miss (the same "100% detection does not mean 100%
+usable frames" lesson from Day 6 and Day 8). Untrusted coordinates entering
+the differencing is what produced the 13.03 phantom speed peak on
+`IMG_7701.mov` (2.5x the two genuine peaks, from the same swing repeated).
+
+Fix: a position is now trusted only if it is a genuine observation with wrist
+visibility >= `VISIBILITY_GATE`, or a short interpolated fill
+(`interpolated=True`, already bounded by `MAX_INTERPOLATION_GAP_SECONDS` and
+deliberately left untouched — that gap-filling behaviour was validated on
+Day 8 and is a separate concern from design gap 2). Untrusted frames become
+NaN; `np.diff` propagates NaN into the diff on both sides of an untrusted
+frame, so each excluded frame widens the resulting zero-notch by one frame in
+each direction. Accepted cost — a short flat notch in the speed signal is a
+much smaller failure mode than a fabricated peak.
+
+`detect_swings` and `describe_peaks` both call `compute_wrist_speed`
+internally and inherit the fix with no changes of their own.
+
+### Regression check
+
+`IMG_7718.mov` has zero low-visibility frames (see below), so it cannot
+exercise the new gating branch — but it is a clean zero-regression check: the
+fix must not change anything on a clip where the gate never fires.
+
+| | before fix | after fix |
+|---|---|---|
+| check_gate.py | elbow/knee/shoulder usable 1.000, 0 gated frames, PASS | identical |
+| swing_count | 3 | 3 |
+| swing 0 | frames [94, 253], peak 154 | identical |
+| swing 1 | frames [339, 498], peak 399 | identical |
+| swing 2 | frames [568, 726], peak 628 | identical |
+
+Output is identical, as expected. **This does not verify the gating logic
+actually removes a phantom peak** — only that it does not disturb footage
+without occlusion. That verification is still open: a future clip with
+genuine self-occlusion (structural on a forehand, per Day 8) is needed to
+confirm the fix does what it is meant to, rather than being merely inert.
+
+### First real tennis clip: IMG_7718.mov
+
+`check_clip.py`: 3840x2160, 59.98 fps container, 727 frames, duplicate ratio
+0.000, effective fps 60.0 — a genuine high-rate capture, not time-stretched.
+PASS.
+
+`check_gate.py`: elbow/knee/shoulder all 1.000 usable, 0 saturated, 0
+out-of-range, 0 low-vis, longest gated run 0 frames for all three joints.
+PASS — the cleanest result of any clip tested to date, real or proxy.
+
+Full perception pipeline via `POST /api/upload?perception_only=true`:
+`detection_rate` 1.0, `interpolated_frames` 0, 3 swings detected — matching 3
+swings actually performed. Neither end of the take was truncated: swing 0
+starts exactly at `peak - pre_frames` (no clipping at the head), and swing 2
+ends at frame 726 against an ideal end of 727 (the video has 727 frames,
+indices 0–726) — a 1-frame difference, not the multi-frame truncation seen on
+Day 8's `IMG_7704` swing 3. The "leave 2 seconds of idle at both ends"
+protocol from Day 8 worked.
+
+### Milestone status
+
+**Phase 2 (Day 10) is MET — closed.** The README §7 criterion ("video outputs
+per-frame joint data + auto swing segmentation") is now demonstrated on real
+tennis footage, which Day 8 explicitly could not claim. Blocker 1 ("still no
+real tennis footage") from Day 8 is resolved by `IMG_7718.mov`.
+
+Two things this closure does **not** cover, and should not be read as
+covering:
+
+- Segmentation parameters have now been validated on exactly two clips (one
+  indoor proxy, one real swing), both the same person and setup. Robustness
+  across distance, camera angle, and swing speed is still unverified.
+- The visibility-gating fix (design gap 2) is code-complete and
+  regression-clean, but its actual effect is unverified — no clip tested so
+  far has exercised the gated branch. This is not a blocker for Phase 2
+  closure (Phase 2's own milestone does not require it), but it should not be
+  treated as "verified" until a clip with real occlusion runs through it.
+
+### Carried forward, unaffected by this closure
+
+Blocker 2 (`backend/reference/forehand.json` still empty) remains open and
+blocks Phase 3 DTW work, not Phase 2. Design gaps 1, 3, 4, 5, 6 (phase-aware
+gate, dead `PHASE3_GATE` code, `trunk` definition, `database.py` /
+`config.DATABASE_URL` mismatch, missing Alembic) are all still open; none of
+them block Phase 2's closure.
+
+### Next
+
+- Start `kalman_filter.py` (Phase 3) — does not depend on the reference
+  trajectory, so it can proceed while blocker 2 is open
+- Source the reference video for `forehand.json` — still the harder of the
+  two Phase 3 blockers
+- When occluded court footage is eventually shot, use it to actually exercise
+  (not just regression-check) the design gap 2 fix
+
+---
+
+## Day 10 — Phase 3 Core: Kalman, MPC, DTW, Trunk Rotation, Full Pipeline Wiring
+**Status:** Complete — Phase 3's four remaining stages (filtering, aligning,
+controlling, plus their assembly into `run_pipeline`) are code-complete and,
+for the first time, verified end-to-end on real tennis footage. Blocker 2
+(no real reference video) is still open; a clearly-flagged synthetic
+placeholder stands in for it.
+
+### Summary
+
+Four algorithm modules were built and independently validated before being
+wired into the pipeline: `kalman_filter.py`, `mpc_controller.py`,
+`trajectory_aligner.py`, and a trunk-rotation rewrite inside `angles.py`.
+Each was checked against synthetic data or a CLI smoke test on its own,
+deliberately before touching `pipeline.py`, because the pipeline was already
+known to be blocked on the filtering stage and there was no way to exercise a
+newly-wired stage without also exercising every stage before it.
+
+Wiring `_stage_aligning` and `_stage_controlling` into `run_pipeline`,
+against real `models.py` JSON-column expectations, surfaced three real bugs —
+none of them in the algorithm modules themselves, all of them in the
+integration path around them. The first full end-to-end run (all four stages,
+real footage, on `IMG_7718.mov`) did not succeed until all three were found.
+
+### Kalman filter bank
+
+`backend/kalman_filter.py`. Constant-velocity model per (joint, axis), Q and R
+built from `KALMAN_ACCEL_STD_M_S2` / `KALMAN_MEASUREMENT_STD_M` and the clip's
+own dt at runtime — the Day 8 fps-independence decision applied for real
+here. Trust criterion: a frame only drives an update step if it is a genuine,
+non-interpolated observation with visibility >= `VISIBILITY_GATE`; every other
+frame (interpolated fill, low-visibility, undetected) is predict-only. This is
+deliberately a different rule from the Day 9 fix to `compute_wrist_speed`,
+which trusts short interpolated fills — the wrist-speed signal is a
+difference over a short window where a linear fill is a reasonable stand-in,
+but a Kalman update is supposed to be correcting the model against a real
+measurement, and an interpolated value is not one.
+
+Validated against `IMG_7718.mov` via the module's own CLI:
+
+```
+right_shoulder  0.0083
+right_elbow     0.0147
+right_wrist     0.0275
+right_hip       0.0015
+right_knee      0.0058
+right_ankle     0.0080
+```
+
+RMSE (metres) rises hip -> shoulder -> knee -> ankle -> elbow -> wrist, which
+is the expected ordering — distal joints move faster and get noisier
+measurements. Nothing here required any change once trunk rotation (below)
+expanded the tracked set; the two new joints came out equally sane:
+
+```
+left_shoulder   0.0082
+left_hip        0.0015
+```
+
+Both mirror their right-side counterparts almost exactly, which is the
+expected result for a person swinging with roughly bilateral posture through
+a stance — a useful sanity check that the new filters are not measuring
+something different from the old ones.
+
+### Trunk rotation redefined — design gap 4 closed
+
+Design gap 4 (open since Day 7) was that `trunk` was defined as
+`(right_shoulder, right_hip, right_knee)`, a three-point angle that is
+near-collinear standing upright and therefore did not measure rotation at
+all. Fixing it required first reading `angles.py` rather than trusting the
+DEVLOG's own prior description of it — the "trunk" key did not exist in
+`build_chains()` at all by this point; it had apparently been retired at some
+earlier session and never replaced, contradicting what Day 6/7 implied about
+it. Always read the file, not the log.
+
+New definition: the angle between the shoulder line (`left_shoulder` ->
+`right_shoulder`) and the hip line (`left_hip` -> `right_hip`), which is what
+"trunk rotation" actually means biomechanically — how far the shoulders have
+turned relative to the hips, not a bent-forward/backward angle at one hip.
+This needs four points instead of three, and two of them (`left_shoulder`,
+`left_hip`) were not previously tracked at all — only the right side was.
+
+Consequences:
+- `config.TRACKED_JOINTS` / `LANDMARK_INDICES` grew from 6 joints (18
+  filters, per Day 8) to 8 joints (24 filters).
+- `angles.py` gained `compute_trunk_rotation()` and an `ANATOMICAL_RANGE`
+  entry `"trunk": (0.0, 120.0)`.
+- `compute_series()` now computes `out["trunk"]` per frame alongside the
+  existing chains.
+
+Verified on synthetic geometry before touching real data: a square arrangement
+of the four points (shoulders and hips parallel) returns 0.0°; rotating the
+shoulder pair 45° and 90° relative to the hip pair returns 45.0° and 90.0°
+exactly. `MPC_STATE_JOINTS` already included `"trunk"` (config predates this
+fix), so `mpc_controller.py` needed no changes at all — it had been carrying
+a joint name that `angles.py` could not actually produce for two sessions.
+
+### MPC controller
+
+`backend/mpc_controller.py`. `SwingMPC`, receding-horizon, SLSQP-solved,
+linearised `A = I`, `B = -I * dt`. Bounds at `MPC_MAX_CORRECTION_DEG`; a rate
+constraint at `MPC_MAX_RATE_DEG` between consecutive horizon steps, which
+README §3.4 declares in its docstring but never actually implements in the
+`scipy.optimize.minimize` call — a real gap in the README's own sample code,
+now added to the outstanding-corrections list above.
+
+Validated via `convergence_demo()`: correction norm 40.336 -> 24.335 over 20
+steps; elbow and knee pin at the ±15° bound (large error relative to the small
+per-step control authority under `dt`-scaled dynamics), trunk decays out of
+the bound as its error shrinks. Matched an independent sandbox re-derivation
+exactly before being trusted.
+
+### DTW trajectory aligner
+
+`backend/trajectory_aligner.py`, using `dtaidistance==2.4.0` as pinned in
+README §8. `align_trajectories()` computes `dtw_ndim.warping_paths()` then the
+best path through them — and here is the second real bug in README's own
+sample code: it calls `dtw_ndim.best_path(paths)`, but `dtw_ndim` has no
+`best_path` function in this version. Confirmed by installing the pinned
+version in a sandbox and inspecting `dir(dtw_ndim)` against `dir(dtw)`
+directly rather than guessing from a stack trace. The correct call is
+`dtw.best_path(paths)` — `best_path` lives on the single-dimension module and
+works fine against the multi-dimensional cost matrix `warping_paths()`
+returns.
+
+A second bug was caught during design, not from a runtime error:
+`_dense()`, which drops frames unusable for any tracked joint before handing
+the series to DTW, must not filter each joint independently. Doing so
+produces per-joint lists of different lengths whenever different joints lose
+different frames, which breaks the `(T, D)` array DTW needs. Fixed by
+computing one shared `keep` index list — a frame survives only if every
+joint is usable at that index — applied uniformly across all joints. This is
+the same "never invent data" principle Day 6-9 applied to interpolation,
+extended to alignment: rather than filling in a plausible value for the
+missing joint, the whole frame is dropped from every joint's series so no
+comparison is ever made against fabricated data.
+
+Validated via `self_check()` against two synthetic cases: a near-identical
+swing (max deviation 2.29°, correctly small) and a deliberately flawed case
+with the elbow offset +20° throughout (max deviation 21.35°, correctly large
+and correctly localised to the elbow joint). Both PASS.
+
+### Synthetic placeholder reference
+
+Blocker 2 (no verified real reference swing) is still open — see the updated
+blocker entry in the Day 8 section. To avoid blocking the rest of Phase 3 on
+it, `generate_placeholder_reference()` writes `backend/reference/forehand.json`
+with `"synthetic_placeholder": true` and a fixed warning string, and
+`load_reference()` prints that warning to stderr on every single load, not
+just the first. The goal is that this can never be quietly mistaken for real
+data three weeks from now — every number it produces is meaningless until a
+real clip replaces it, and the loud warning is meant to make that
+impossible to forget mid-debugging, which is exactly what happened during
+this session's own diagnosis (see below).
+
+### Pipeline wiring
+
+`_stage_aligning` and `_stage_controlling` implemented in `pipeline.py`,
+computing both `state_estimation` (raw vs. filtered trajectories,
+`kalman_rmse` as a scalar mean plus a per-joint breakdown) and
+`error_analysis` (`dtw_distance`, `deviation_curve`, `max_deviation`,
+`alignment_path`, `joints_used`, `joints_excluded`) from the same per-swing
+angle-series pass, to avoid computing angles twice. Key names were checked
+against `models.py`'s `sync_denormalised_fields()`, which reads
+`state_estimation.get("kalman_rmse")` (must be a plain float, not the
+per-joint dict) and `error_analysis.get("dtw_distance")` (exact key) —
+getting either wrong would not raise an error, it would just leave the
+denormalised columns silently null.
+
+`current_error` for `_stage_controlling` is the **mean** deviation per joint
+across the full aligned path, not the deviation at a single contact frame.
+README §3.4 literally says "current_error: joint angle deviation at CURRENT
+FRAME", implying a single instant — but design gap 1 (no phase segmentation)
+is still open, so there is no principled way yet to pick which path step is
+"contact". Documented in the code as a v1 simplification to revisit once
+phase segmentation exists.
+
+### Three integration bugs found getting the first end-to-end run to complete
+
+None of these are in the four algorithm modules above — all three are in how
+`pipeline.py` drives them. Finding them took three separate rounds of
+diagnosis, and the first two rounds pursued the wrong hypothesis, which is
+worth recording so it is not repeated.
+
+**Symptom:** after wiring, a real upload of `IMG_7718.mov` (not
+`perception_only`) advanced cleanly through perceiving, filtering and
+aligning, then sat at `"status": "processing", "stage": "controlling",
+"progress": 85` indefinitely — no error, no CPU usage, no console output
+beyond normal request logs.
+
+**Wrong initial hypothesis:** a BLAS/threading deadlock in
+`scipy.optimize.minimize` (SLSQP) running inside a FastAPI/Starlette
+background-task worker thread on Windows. This looked plausible — 0% CPU
+with no error is a classic native-deadlock signature — and both `main.py`
+(single-threaded BLAS env vars, set as the literal first lines of the file,
+before any other import) and a wall-clock timeout wrapper around the solve
+call were added on this basis. Two `py-spy dump` captures, taken while the
+task was reportedly still stuck, both showed every thread genuinely idle —
+which in hindsight was the correct signal that no deadlock existed, but was
+initially read as inconclusive because the symptom so strongly resembled a
+hang that "the process finished and nothing is wrong with the threads" did
+not seem like a candidate explanation yet.
+
+**Bug 1 (real, worth keeping the fix even though it was not the root cause):**
+the timeout wrapper used `with concurrent.futures.ThreadPoolExecutor(...) as
+ex:`. Exiting a `with` block on a `ThreadPoolExecutor` always calls
+`shutdown(wait=True)`, which blocks until every submitted thread finishes —
+including one that is genuinely hung, which would silently defeat the
+timeout entirely regardless of the `future.result(timeout=...)` call inside
+it. Fixed by managing the executor manually and calling
+`shutdown(wait=False)` after a timeout, so a truly hung thread leaks (harmless
+— it dies with the process) instead of blocking the caller:
+
+```python
+def _solve_with_timeout(mpc, current_error, timeout_seconds=10.0):
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = ex.submit(mpc.solve_dict, current_error)
+    try:
+        result = future.result(timeout=timeout_seconds)
+    except concurrent.futures.TimeoutError:
+        ex.shutdown(wait=False)
+        raise TimeoutError(f"MPC solve exceeded {timeout_seconds}s ...")
+    else:
+        ex.shutdown(wait=False)
+        return result
+```
+
+**Bug 2 (the actual root cause of the "hang"):** `run_pipeline`'s success
+path never called `_enter(db, task, TaskStage.DONE)` after the final assemble
+loop. Compare the early-exit branch for `perception_only`, which does call
+it — the full-run branch simply fell through the bottom of the `try` block
+into `finally: db.close()` with no explicit commit and no stage advance.
+The MPC solve itself was fast the entire time (matching the independent CLI
+verification of `mpc_controller.py`); the task genuinely finished within a
+second or two of entering `"controlling"`. Nothing was ever hung. The
+database row simply never received the update that would have said so, so it
+sat at its last successfully-entered stage forever, and every symptom —
+0% CPU, no error, idle threads on every `py-spy` capture — followed from
+that. Fixed with one added line after the assemble loop:
+
+```python
+        _enter(db, task, TaskStage.DONE)
+
+    except Exception as exc:
+```
+
+**Bug 3 (found once Bug 2 got the task to actually complete):** the first
+`"completed"` result had all three of `state_estimation`, `error_analysis`
+and `control_output` sitting at `{}` for all three swings — the assemble
+loop had run, but as a no-op. Cause: `_write_perception` reads `task.swings`
+once early on (`for existing in list(task.swings): db.delete(existing)`),
+which triggers SQLAlchemy's first, and therefore cached, load of that
+relationship for the rest of the session — then adds the new `Swing` rows via
+`db.add(swing)` with a plain `task_id=task.id` foreign key, not through the
+ORM relationship (`task.swings.append(...)`). Setting a foreign key column
+directly does not update an already-loaded parent-side collection cache.
+`task.swings`, read again later in `run_pipeline`'s assemble loop, still
+returned the stale (empty, pre-insert) collection, so `zip(task.swings,
+state_estimations, error_analyses, control_outputs)` iterated zero times —
+no exception, since zipping against an empty sequence is valid, just silently
+wrong. Fixed by re-querying fresh instead of trusting the cached relationship:
+
+```python
+        swings = (
+            db.query(Swing)
+            .filter(Swing.task_id == task.id)
+            .order_by(Swing.swing_index)
+            .all()
+        )
+        for swing, state, error, control in zip(
+            swings, state_estimations, error_analyses, control_outputs
+        ):
+            ...
+```
+
+**Lesson, stated generally so it applies next time:** "stuck at a stage with
+0% CPU and no error" has (at least) two very different causes that produce
+an identical symptom — a genuine deadlock, and a background job that finished
+correctly but never told the database. The second is far more common than
+the first and far cheaper to check first: it costs one read of the function's
+success path, versus BLAS environment variables, a timeout wrapper, and two
+administrator-elevated `py-spy` captures. Both fixes (Bug 1's timeout
+wrapper, the single-threaded BLAS env vars in `main.py`) are being kept
+regardless — they are correct defensive measures even though they were not
+what was actually wrong this time — but the next unexplained hang should
+check for a missing terminal state-transition before reaching for a
+threading diagnosis.
+
+### Verification — first full end-to-end completed run
+
+`IMG_7718.mov`, full pipeline (not `perception_only`):
+
+```
+POST /api/upload            -> task_id
+GET  /api/task/{id}  (poll) -> processing/perceiving -> ... -> completed/done/100
+GET  /api/result/{id}
+```
+
+All three swings returned non-empty `state_estimation`, `error_analysis` and
+`control_output`. Structure checked field by field:
+`raw_trajectories` / `filtered_trajectories` present per joint with
+frame-length series of plausible angle values (right elbow roughly 90-160°
+across swing 0, consistent with a forehand's backswing-to-follow-through
+range); `kalman_rmse` a scalar, `kalman_rmse_by_joint` a per-joint dict;
+`dtw_distance`, `max_deviation` (`{"joint": "shoulder", "path_index": 89,
+"value": 51.8}` on swing 0), `alignment_path`, `joints_used` =
+`["elbow", "knee", "shoulder", "trunk"]`, `joints_excluded` = `[]` — trunk
+rotation participated in DTW alignment correctly on its first real-data run;
+`control_output.mpc_targets` present for all three MPC state joints with
+`current_deviation` and `recommended_correction`, corrections clustered near
+the ±15° bound.
+
+**The correction values being pinned near the bound is expected, not a new
+bug.** The synthetic placeholder reference holds constant angles (elbow 45°,
+knee 45°, shoulder 45°, trunk 30° throughout) that do not resemble a real
+forehand's angle curve, so DTW reports large deviations against it and the
+MPC controller saturates its per-step correction — exactly the large-error
+saturation behaviour independently verified in `mpc_controller.py`'s own
+`convergence_demo()`. **None of the numbers in this result are meaningful.**
+What is verified is that data flows correctly through all four stages, with
+the right shapes and the right keys, on real footage, for the first time.
+
+### Milestone status
+
+Phase 3's core pipeline — filtering, aligning, controlling, and their
+assembly into a single completed task — is code-complete and, for the first
+time, demonstrated end-to-end on real tennis footage rather than only on
+synthetic per-module tests. This is not the same as Phase 3 being *finished*:
+blocker 2 (a real, verified reference swing) is still open, `scorer.py` /
+`feedback.py` are untouched (`score` stays `{}`), and design gaps 1, 3, 5, 6
+are all still open and unaffected by this session's work. Design gap 4
+(trunk definition) is closed — see above and the updated Day 8 entry.
+
+### Carried forward, unaffected by this session
+
+Design gaps 1 (phase-aware gate), 3 (dead `PHASE3_GATE` code), 5
+(`database.py` / `config.DATABASE_URL` mismatch), 6 (missing Alembic) are all
+still open. Blocker 3 from Day 8 (segmentation parameters validated on only
+two clips) is also unaffected.
+
+### Next
+
+- Source and verify a real reference video demonstrating correct forehand
+  technique for `forehand.json` — the single remaining item that makes every
+  number downstream of `_stage_aligning` and `_stage_controlling` meaningful
+  instead of a wiring smoke test. This is fundamentally a data-acquisition
+  task, not a coding one.
+- `scorer.py` / `feedback.py` — `Swing.score` has stayed `{}` through every
+  session so far; still out of scope until the reference video makes a score
+  meaningful.
+- Design gaps 1, 3, 5, 6 remain open; none block further Phase 3 work, all
+  are cheap to fix whenever there is a natural gap in the schedule.

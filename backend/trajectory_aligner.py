@@ -1,0 +1,388 @@
+"""
+Trajectory alignment module: DTW between a user's swing and the reference
+technique.
+
+README section 3.3: different players and different swings have different
+timing rhythms, so direct frame-by-frame comparison is not valid. Dynamic
+Time Warping finds the best monotonic alignment between the two joint-angle
+time series and computes deviations along that alignment path, using
+dtaidistance's dtw_ndim so every tracked joint warps together under ONE
+shared alignment path — a swing does not warp its elbow and its knee on
+independent timelines.
+
+BUG FOUND while validating this against dtaidistance==2.4.0 (the version
+requirements.txt pins): README's sample code calls
+`dtw_ndim.best_path(paths)`. That function does not exist on dtw_ndim in
+this version — `best_path` lives on `dtaidistance.dtw`, not `dtw_ndim`.
+Calling the README version raises AttributeError immediately. Confirmed by
+installing 2.4.0 and inspecting both modules directly, not by inference.
+
+BLOCKED (DEVLOG blocker 2): backend/reference/forehand.json is still empty.
+No qualifying instructional footage has been found — every candidate so far
+has failed either the duplicate-frame check or the "does it actually
+demonstrate correct technique" requirement, and the second of those needs a
+human judgment call this module cannot make. align_trajectories() itself has
+no dependency on the reference file's existence, so it is implemented and
+validated here against synthetic data, the same standalone-first strategy
+used for kalman_filter.py and mpc_controller.py before their consumers
+existed (see self_check() below — two synthetic cases: a near-identical
+time-warped copy, which should show small deviations, and the same copy
+with a deliberate +20 deg elbow offset simulating a technique flaw, which
+should be caught and correctly attributed to the elbow). Loading
+backend/reference/forehand.json and wiring this into
+pipeline._stage_aligning is NOT done here — see the TODO below.
+
+JOINT ORDERING
+--------------
+Both series are dicts keyed by joint name (whatever angles.compute_series
+returns — "elbow", "knee", "shoulder", "trunk", ...). The dimensions handed
+to dtw_ndim are built from an EXPLICIT joint order — the sorted intersection
+of the two series by default — never raw dict iteration order. Same
+reasoning Day 8 applied to MPC_Q_WEIGHTS: an implicit order is a
+silent-swap bug waiting for the day a joint is added or two callers
+populate their dicts in different orders.
+
+TODO before this can be wired into pipeline._stage_aligning:
+  1. Source and verify a reference video (blocker 2) and populate
+     backend/reference/forehand.json.
+  2. Decide what "current_error" (README section 3.4's MPC input) means in
+     terms of this module's output: the deviation at the contact frame only,
+     per README's literal wording, or something aggregated over a phase
+     window. Entangled with design gap 1 (the gate has no notion of phase)
+     — a decision to make once real deviation curves exist to look at, not
+     before.
+"""
+
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+from dtaidistance import dtw, dtw_ndim
+import json
+import sys
+from pathlib import Path
+
+import analyzer
+import angles
+from config import REFERENCE_FOREHAND_PATH
+
+
+PLACEHOLDER_WARNING = (
+    "backend/reference/forehand.json is SYNTHETIC PLACEHOLDER data, not a "
+    "verified reference of correct forehand technique (DEVLOG blocker 2 is "
+    "still open). Any DTW distance or MPC correction computed against it is "
+    "meaningless as coaching output — it exists only to exercise the "
+    "aligning/controlling pipeline end to end before real reference footage "
+    "is sourced. Replace this file once a qualifying clip is found; no code "
+    "change is needed elsewhere."
+)
+
+
+def load_reference(path: Optional[Path] = None) -> Dict[str, List[float]]:
+    """
+    Load the reference joint-angle series DTW aligns against.
+
+    Raises FileNotFoundError with a clear message if the file is missing —
+    the expected state until DEVLOG blocker 2 (source and verify a reference
+    video) is resolved. If the loaded file is flagged
+    "synthetic_placeholder": true, a warning prints to stderr on every load
+    so a placeholder can never quietly be mistaken for real data.
+    """
+    path = path or REFERENCE_FOREHAND_PATH
+    if not path.exists():
+        raise FileNotFoundError(
+            f"No reference trajectory at {path}. DEVLOG blocker 2: a "
+            "qualifying instructional video must be sourced and verified "
+            "before DTW can run for real. Call generate_placeholder_reference() "
+            "for a clearly-labelled synthetic stand-in to exercise the "
+            "pipeline in the meantime."
+        )
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+
+    if data.get("synthetic_placeholder"):
+        print(f"WARNING: {PLACEHOLDER_WARNING}", file=sys.stderr)
+
+    return data["joints"]
+
+
+def generate_placeholder_reference(path: Optional[Path] = None) -> None:
+    """
+    Write a clearly-labelled SYNTHETIC reference file so the full
+    aligning/controlling pipeline can be exercised end to end before a real
+    reference video exists. Built from the same synthetic-swing generator as
+    self_check() — NOT real biomechanics data. Do not use its numbers to
+    judge anyone's technique.
+    """
+    path = path or REFERENCE_FOREHAND_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    swing = _synthetic_swing(n_frames=120)
+    payload = {
+        "synthetic_placeholder": True,
+        "warning": PLACEHOLDER_WARNING,
+        "joints": {
+            "elbow": swing["elbow"],
+            "knee": swing["knee"],
+            # _synthetic_swing only models elbow/knee. shoulder/trunk get a
+            # flat, plausible constant so they flow through the pipeline
+            # without being mistaken for a real curve.
+            "shoulder": [45.0] * len(swing["elbow"]),
+            "trunk": [30.0] * len(swing["elbow"]),
+        },
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+    print(f"Wrote SYNTHETIC placeholder reference to {path}")
+    print(PLACEHOLDER_WARNING)
+
+
+def _dense(series: Dict[str, List["angles.AngleSample"]]) -> Dict[str, List[float]]:
+    """
+    Drop frames where ANY joint is unusable, keeping only frames where every
+    joint has a usable value.
+
+    DTW's (T, D) array needs every joint's list to be the SAME LENGTH, so
+    joints cannot be filtered independently of each other — dropping a
+    low-visibility elbow frame but keeping that same frame for knee would
+    silently misalign every later index between the two series. DTW does not
+    require even time sampling — it aligns whatever ordered sequence it is
+    given — so dropping frames entirely (rather than interpolating through
+    them) is safe and avoids inventing coordinates for something that feeds
+    a score. angles.py deliberately leaves this decision to the downstream
+    consumer; this is that decision, made and documented.
+    """
+    if not series:
+        return {}
+    n = len(next(iter(series.values())))
+    keep = [
+        i for i in range(n)
+        if all(samples[i].usable for samples in series.values())
+    ]
+    return {
+        joint: [samples[i].value for i in keep]
+        for joint, samples in series.items()
+    }
+
+
+def raw_angle_series(
+    frames: List[dict], start: int, end: int, side: str = "right"
+) -> Dict[str, List[float]]:
+    """Dense per-joint angle series from RAW (unfiltered) world landmarks,
+    over frames[start:end+1]. Feeds Layer 1's raw-trajectory display."""
+    window = analyzer.to_angle_frames(frames[start:end + 1])
+    series = angles.compute_series(window, side=side)
+    return _dense(series)
+
+
+def filtered_angle_series(
+    frames: List[dict], start: int, end: int, side: str = "right"
+) -> Dict[str, List[float]]:
+    """
+    Dense per-joint angle series from Kalman-FILTERED world landmarks, over
+    frames[start:end+1]. This is what DTW aligns against the reference, and
+    what Layer 1's filtered-trajectory display uses.
+
+    No visibility key is set on the window dicts, so angles.compute_angle
+    receives visibility=None and skips its gate — trustworthiness was
+    already decided by kalman_filter's own predict/update logic; re-applying
+    the raw MediaPipe visibility score to an already-filtered position would
+    gate on the wrong thing. A joint whose filter has not yet initialised
+    (world_filtered[joint] is None, only possible on leading frames) is
+    simply omitted from that frame's points dict, which
+    angles.compute_angle already treats as MISSING.
+    """
+    window = []
+    for f in frames[start:end + 1]:
+        wf = f.get("world_filtered") or {}
+        pts = {j: v for j, v in wf.items() if v is not None}
+        window.append({"world": pts})
+    series = angles.compute_series(window, side=side)
+    return _dense(series)
+
+def _stack(series: Dict[str, Sequence[float]], joints: Sequence[str]) -> np.ndarray:
+    """(T, D) array in the given joint order. Raises on a missing joint —
+    silently dropping a dimension would misalign D between calls."""
+    missing = [j for j in joints if j not in series]
+    if missing:
+        raise KeyError(f"joints missing from series: {missing}")
+    return np.array([series[j] for j in joints], dtype=np.double).T
+
+
+def align_trajectories(
+    user_series: Dict[str, Sequence[float]],
+    reference_series: Dict[str, Sequence[float]],
+    joints: Optional[Sequence[str]] = None,
+) -> dict:
+    """
+    Align a user's per-frame joint angle series to a reference series via
+    multi-dimensional DTW.
+
+    Args:
+        user_series, reference_series: {joint_name: [angle_deg, ...]}. Both
+            must be dense — no gaps, no NaN — angles.py's own gating is
+            responsible for that upstream.
+        joints: explicit dimension order. Defaults to the sorted
+            intersection of keys present in BOTH series, so a joint present
+            in only one (e.g. computed with a different ANGLE_DEFINITIONS
+            set) is excluded rather than raising — but the excluded set is
+            reported in the return value so it is never silently lost.
+
+    Returns a dict:
+        distance: float, whole-trajectory multi-dimensional DTW distance.
+        path: list of (i, j) index pairs, the best alignment path.
+        deviation_curve: {joint_name: [user[i] - reference[j] for (i, j) in
+            path]} — one entry per step along the path, NOT per input frame;
+            a warped step can repeat a frame from either series.
+        max_deviation: {"joint": name, "path_index": int, "value": float} —
+            the single largest-magnitude deviation across all joints and
+            path steps. No phase label yet (design gap 1 is unresolved).
+        joints_used: the explicit joint order actually aligned.
+        joints_excluded: joints present in only one of the two series.
+    """
+    if joints is None:
+        joints = sorted(set(user_series) & set(reference_series))
+    excluded = sorted((set(user_series) | set(reference_series)) - set(joints))
+
+    if not joints:
+        raise ValueError("No joints in common between user and reference series")
+
+    user_arr = _stack(user_series, joints)
+    ref_arr = _stack(reference_series, joints)
+
+    distance, paths = dtw_ndim.warping_paths(user_arr, ref_arr)
+    best_path = dtw.best_path(paths)  # NOT dtw_ndim.best_path — see module docstring
+
+    deviation_curve = {j: [] for j in joints}
+    for i, j_idx in best_path:
+        for d, joint in enumerate(joints):
+            deviation_curve[joint].append(float(user_arr[i, d] - ref_arr[j_idx, d]))
+
+    max_deviation = {"joint": None, "path_index": None, "value": 0.0}
+    for joint in joints:
+        for step, value in enumerate(deviation_curve[joint]):
+            if abs(value) > abs(max_deviation["value"]):
+                max_deviation = {"joint": joint, "path_index": step, "value": value}
+
+    return {
+        "distance": float(distance),
+        "path": [(int(i), int(j)) for i, j in best_path],
+        "deviation_curve": deviation_curve,
+        "max_deviation": max_deviation,
+        "joints_used": list(joints),
+        "joints_excluded": excluded,
+    }
+
+
+# --------------------------------------------------------------------------
+# Standalone validation: synthetic sequences
+#
+# No qualifying reference clip exists yet (blocker 2), so this validates the
+# alignment math itself against synthetic angle curves shaped like a real
+# swing (backswing -> contact -> follow-through), the same standalone-first
+# strategy used for kalman_filter.py and mpc_controller.py.
+# --------------------------------------------------------------------------
+
+
+def _synthetic_swing(
+    n_frames: int = 90,
+    elbow_range: Tuple[float, float] = (95.0, 145.0),
+    knee_range: Tuple[float, float] = (150.0, 135.0),
+    contact_frame: Optional[int] = None,
+) -> Dict[str, List[float]]:
+    """
+    A plausible elbow/knee angle curve: opens from backswing to contact,
+    closes slightly through follow-through. Not real biomechanics data —
+    only shaped well enough to give DTW something non-trivial to align.
+    """
+    if contact_frame is None:
+        contact_frame = n_frames // 2
+    t = np.arange(n_frames)
+
+    elbow = np.piecewise(
+        t.astype(float),
+        [t <= contact_frame, t > contact_frame],
+        [
+            lambda x: elbow_range[0]
+            + (elbow_range[1] - elbow_range[0]) * (x / contact_frame),
+            lambda x: elbow_range[1]
+            - 0.2 * (elbow_range[1] - elbow_range[0])
+            * ((x - contact_frame) / (n_frames - contact_frame)),
+        ],
+    )
+    knee = knee_range[0] + (knee_range[1] - knee_range[0]) * (t / n_frames)
+
+    return {"elbow": elbow.tolist(), "knee": knee.tolist()}
+
+
+def _time_warp(
+    series: Dict[str, List[float]],
+    stretch: float,
+    offset: Dict[str, float],
+    noise_std: float,
+    seed: int,
+) -> Dict[str, List[float]]:
+    """Resample a series onto a stretched timeline, add a per-joint constant
+    offset (simulates a technique flaw) and measurement noise."""
+    rng = np.random.default_rng(seed)
+    out = {}
+    for joint, values in series.items():
+        values = np.array(values, dtype=float)
+        n_new = max(2, int(round(len(values) * stretch)))
+        src_idx = np.linspace(0, len(values) - 1, n_new)
+        warped = np.interp(src_idx, np.arange(len(values)), values)
+        warped = warped + offset.get(joint, 0.0)
+        warped = warped + rng.normal(0.0, noise_std, size=warped.shape)
+        out[joint] = warped.tolist()
+    return out
+
+
+def self_check() -> None:
+    """
+    Two checks, printed rather than asserted so the CLI stays informative
+    even if a check fails:
+
+    1. A near-identical, merely time-stretched and lightly noisy copy of the
+       reference should align with SMALL deviations (noise-scale, a few
+       degrees) once DTW removes the timing difference.
+    2. The same copy with a deliberate +20 deg elbow offset (a simulated
+       technique flaw) should be caught: max_deviation should land on
+       "elbow" and be close to 20.
+    """
+    reference = _synthetic_swing()
+
+    close = _time_warp(reference, stretch=1.15, offset={}, noise_std=1.0, seed=0)
+    result_close = align_trajectories(close, reference)
+    print("Case 1 — near-identical, time-warped + noise only")
+    print(f"  distance          : {result_close['distance']:.2f}")
+    print(f"  max |deviation|   : {abs(result_close['max_deviation']['value']):.2f} deg "
+          f"({result_close['max_deviation']['joint']})")
+
+    flawed = _time_warp(reference, stretch=1.15, offset={"elbow": 20.0},
+                         noise_std=1.0, seed=0)
+    result_flawed = align_trajectories(flawed, reference)
+    print("\nCase 2 — same, plus a +20 deg elbow offset (simulated flaw)")
+    print(f"  distance          : {result_flawed['distance']:.2f}")
+    print(f"  max |deviation|   : {abs(result_flawed['max_deviation']['value']):.2f} deg "
+          f"({result_flawed['max_deviation']['joint']})")
+
+    ok = (
+        abs(result_close["max_deviation"]["value"]) < 6.0
+        and result_flawed["max_deviation"]["joint"] == "elbow"
+        and abs(result_flawed["max_deviation"]["value"]) > 12.0
+        and result_flawed["distance"] > result_close["distance"]
+    )
+    print("\nPASS" if ok else "\nFAIL — alignment did not behave as expected")
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--write-placeholder", action="store_true",
+                     help="Write a SYNTHETIC placeholder forehand.json and exit.")
+    args = ap.parse_args()
+
+    if args.write_placeholder:
+        generate_placeholder_reference()
+    else:
+        self_check()
