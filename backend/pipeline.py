@@ -134,9 +134,21 @@ def _stage_aligning(filtered_frames, segments, side="right"):
     import kalman_filter
     import trajectory_aligner
 
-    reference = trajectory_aligner.load_reference()
+    reference_doc = trajectory_aligner.load_reference_document()
+    reference = reference_doc["joints"]
+
+    # Stamped into every error_analysis below. Without it a dtw_distance cannot
+    # be traced to the reference that produced it, so rebuilding the reference
+    # silently orphans every earlier result — the numbers keep looking
+    # comparable while no longer being comparable.
+    #
+    # "unversioned" rather than None: a reference built before ids existed is a
+    # real, distinguishable state, and a sentinel says so where a null would
+    # look like a write that failed.
+    reference_id = reference_doc.get("reference_id") or "unversioned"
 
     results = []
+    all_filtered = []
     for start, end in segments:
         raw_series = trajectory_aligner.raw_angle_series(
             filtered_frames, start, end, side=side
@@ -158,6 +170,9 @@ def _stage_aligning(filtered_frames, segments, side="right"):
 
         alignment = trajectory_aligner.align_trajectories(filtered_series, reference)
         error_analysis = {
+            # First, because it is the only key that says what these numbers
+            # were computed against.
+            "reference_id": reference_id,
             "dtw_distance": alignment["distance"],
             "deviation_curve": alignment["deviation_curve"],
             "max_deviation": alignment["max_deviation"],
@@ -167,8 +182,58 @@ def _stage_aligning(filtered_frames, segments, side="right"):
         }
 
         results.append((state_estimation, error_analysis))
+        all_filtered.append(filtered_series)
+
+    # Swing-to-swing distances, computed once and stored per swing as that
+    # swing's row of the matrix. Storing it row-wise means no new column and no
+    # migration (create_all cannot alter tables — DEVLOG design gap 6), and
+    # Task.to_result_dict can reassemble the whole matrix at read time from
+    # data each swing already owns.
+    matrix = trajectory_aligner.pairwise_distances(all_filtered)
+    for index, (_state, error) in enumerate(results):
+        error["pairwise_distances"] = (
+            {str(j): matrix[index][j] for j in range(len(matrix)) if j != index}
+            if matrix else {}
+        )
 
     return results
+
+
+def _consistency_score(swings) -> Optional[float]:
+    """
+    README section 2's consistency score, computed pairwise rather than against
+    the reference.
+
+    README defines it as "the mean DTW distance across all swings, measuring
+    stroke repeatability". Those two halves pull apart once you try to
+    implement them: the mean distance to the reference does not measure
+    repeatability at all. It is dominated by how far the player is from the
+    reference, it scores two mutually-identical swings badly if both differ
+    from the reference, and it collapses entirely when the reference was built
+    from one of these same swings - that swing then scores near zero against
+    itself and drags the mean down for a reason unrelated to consistency.
+    Observed directly: with the reference taken from swing 0, the three
+    distances were 29.4 / 101.5 / 94.8 and the resulting cv was 53%, which
+    described the reference's provenance rather than the player.
+
+    The pairwise mean honours the stated PURPOSE, which is the half worth
+    keeping, and it is independent of whether the reference is correct,
+    present, or drawn from this very video.
+
+    Returns None below two swings: repeatability is undefined for a single
+    stroke, and returning a number there would imply evidence that does not
+    exist.
+    """
+    values = []
+    for swing in swings:
+        row = (swing.error_analysis or {}).get("pairwise_distances") or {}
+        for other, distance in row.items():
+            # Each unordered pair appears twice in the matrix; count it once.
+            if distance is not None and int(other) > swing.swing_index:
+                values.append(float(distance))
+    if not values:
+        return None
+    return float(np.mean(values))
 
 
 def _solve_with_timeout(mpc, current_error, timeout_seconds=10.0):
@@ -396,6 +461,11 @@ def run_pipeline(task_id: str, stop_after: Optional[str] = None):
             swing.error_analysis = error
             swing.control_output = control
             swing.sync_denormalised_fields()
+
+        # After sync_denormalised_fields, not before: it is what populates
+        # Swing.dtw_distance from the error_analysis blob, and this reads that
+        # column rather than reaching back into the JSON.
+        task.consistency_score = _consistency_score(swings)
 
         _enter(db, task, TaskStage.DONE)
 

@@ -234,6 +234,7 @@ class Task(Base):
             "status": self.status.value,
             "swing_count": self.swing_count,
             "consistency_score": self.consistency_score,
+            "consistency": self.consistency_detail(),
             "video_meta": {
                 "fps": self.fps,
                 "frame_count": self.frame_count,
@@ -242,6 +243,59 @@ class Task(Base):
             },
             "swings": [s.to_dict() for s in self.swings],
             "overlay_video_url": self.overlay_video_url,
+        }
+
+    def consistency_detail(self) -> dict[str, Any]:
+        """Repeatability across this video's swings, derived at read time.
+
+        Two different questions, kept apart because conflating them is what
+        made the earlier version misleading.
+
+        pairwise — distance between the swings THEMSELVES. This is
+        repeatability, and it holds whether or not the reference is correct,
+        present, or drawn from one of these same swings.
+
+        to_reference — distance from each swing to the reference. This is
+        accuracy, and it is only as meaningful as the reference is. When the
+        reference was built from one of these swings, that swing's entry is
+        near zero by construction and must not be read as a good score.
+
+        Derived rather than stored: it is a pure function of values the swings
+        already own, so a column would be a second copy that can fall out of
+        step with the first — and adding one would need a migration that
+        create_all cannot perform.
+        """
+        def summarise(values: list[float]) -> dict[str, Any]:
+            if len(values) < 2:
+                return {"n": len(values), "mean": None, "std": None, "cv": None}
+            mean = sum(values) / len(values)
+            var = sum((v - mean) ** 2 for v in values) / (len(values) - 1)
+            std = var ** 0.5
+            return {
+                "n": len(values),
+                "mean": mean,
+                "std": std,
+                "cv": (std / mean) if mean else None,
+                "values": values,
+            }
+
+        pairs: list[float] = []
+        matrix: dict[str, dict[str, Any]] = {}
+        for swing in self.swings:
+            row = (swing.error_analysis or {}).get("pairwise_distances") or {}
+            matrix[str(swing.swing_index)] = row
+            for other, distance in row.items():
+                if distance is not None and int(other) > swing.swing_index:
+                    pairs.append(float(distance))
+
+        to_reference = [
+            s.dtw_distance for s in self.swings if s.dtw_distance is not None
+        ]
+
+        return {
+            "pairwise": summarise(pairs),
+            "to_reference": summarise(to_reference),
+            "matrix": matrix,
         }
 
     def __repr__(self) -> str:  # pragma: no cover

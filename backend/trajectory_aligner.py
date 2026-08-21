@@ -53,7 +53,7 @@ TODO before this can be wired into pipeline._stage_aligning:
      before.
 """
 
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from dtaidistance import dtw, dtw_ndim
@@ -77,15 +77,21 @@ PLACEHOLDER_WARNING = (
 )
 
 
-def load_reference(path: Optional[Path] = None) -> Dict[str, List[float]]:
+def load_reference_document(path: Optional[Path] = None) -> Dict[str, Any]:
     """
-    Load the reference joint-angle series DTW aligns against.
+    Load the WHOLE reference document, not just its joint series.
 
-    Raises FileNotFoundError with a clear message if the file is missing —
-    the expected state until DEVLOG blocker 2 (source and verify a reference
-    video) is resolved. If the loaded file is flagged
-    "synthetic_placeholder": true, a warning prints to stderr on every load
-    so a placeholder can never quietly be mistaken for real data.
+    load_reference() returns only data["joints"], which was correct when that
+    was all the file held. A reference built by build_reference.py also carries
+    reference_id, contact_index and phase_bounds, and all three were being
+    discarded at this boundary — including the two the contact-anchored,
+    phase-split aligner needs. Nothing failed loudly, because dropping keys
+    from a dict is not an error; the information simply never arrived.
+
+    Raises FileNotFoundError with a clear message if the file is missing. If
+    the loaded file is flagged "synthetic_placeholder": true, a warning prints
+    to stderr on every load so a placeholder can never quietly be mistaken for
+    real data.
     """
     path = path or REFERENCE_FOREHAND_PATH
     if not path.exists():
@@ -102,7 +108,18 @@ def load_reference(path: Optional[Path] = None) -> Dict[str, List[float]]:
     if data.get("synthetic_placeholder"):
         print(f"WARNING: {PLACEHOLDER_WARNING}", file=sys.stderr)
 
-    return data["joints"]
+    return data
+
+
+def load_reference(path: Optional[Path] = None) -> Dict[str, List[float]]:
+    """
+    Just the joint-angle series DTW aligns against.
+
+    Behaviour is unchanged for every existing caller. Anything that needs the
+    reference's identity or phase structure should call
+    load_reference_document() instead.
+    """
+    return load_reference_document(path)["joints"]
 
 
 def generate_placeholder_reference(path: Optional[Path] = None) -> None:
@@ -271,6 +288,54 @@ def align_trajectories(
         "joints_used": list(joints),
         "joints_excluded": excluded,
     }
+
+
+def pairwise_distances(
+    series_list: Sequence[Dict[str, Sequence[float]]],
+    joints: Optional[Sequence[str]] = None,
+    max_swings: int = 12,
+) -> List[List[Optional[float]]]:
+    """
+    DTW distance between every pair of swings in one video.
+
+    WHY THIS EXISTS SEPARATELY FROM THE REFERENCE DISTANCE
+    ------------------------------------------------------
+    README section 2 calls the consistency score a measure of "stroke
+    repeatability", but computing it as the mean distance TO THE REFERENCE does
+    not measure that. That mean is dominated by how far the player is from the
+    reference: two swings identical to each other but both far from it score
+    badly, and two that differ wildly but average out score well. It also
+    breaks outright when the reference was built from one of these very swings,
+    which scores ~0 against itself and drags the mean down for a reason that
+    has nothing to do with repeatability.
+
+    Distance between the swings themselves has none of those problems. It is
+    independent of whether the reference is correct, present, or derived from
+    this same video - which currently makes it the only number in the pipeline
+    that does not inherit the reference's limitations.
+
+    Returns a symmetric matrix with a zero diagonal. Entries are None where a
+    pair could not be aligned (no joints in common), so a failure is visible
+    rather than being mistaken for a distance of zero.
+
+    O(n^2) DTW solves. Capped at max_swings because a long rally video would
+    otherwise turn a seconds-long stage into a minutes-long one; beyond the cap
+    the matrix is returned empty rather than silently truncated to a subset,
+    since a partial matrix would be read as if it covered everything.
+    """
+    n = len(series_list)
+    if n < 2 or n > max_swings:
+        return []
+
+    matrix: List[List[Optional[float]]] = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1, n):
+            try:
+                d = align_trajectories(series_list[i], series_list[j], joints)["distance"]
+            except ValueError:
+                d = None
+            matrix[i][j] = matrix[j][i] = d
+    return matrix
 
 
 # --------------------------------------------------------------------------
