@@ -2,10 +2,9 @@
 Control module: DTW deviation -> constrained-optimal correction targets.
 
 Implements SwingMPC per README section 3.4: a receding-horizon MPC solved
-with scipy SLSQP over a linearized error-decay model. Only the FIRST step of
-the optimal sequence is ever used (receding horizon), re-solved from scratch
-at the next call — this is what makes it robust to model errors that would
-otherwise compound.
+with scipy SLSQP over a linearised error-decay model. Only the FIRST step of
+the optimal sequence is ever published as the recommendation (receding
+horizon), re-solved from scratch at the next call.
 
 STATE VECTOR
 ------------
@@ -16,43 +15,71 @@ because a silent reordering elsewhere (e.g. in angles.py) would otherwise
 swap weights with no error. Building Q, and every vector passed to solve(),
 from MPC_STATE_JOINTS at call time preserves that guarantee here.
 
-LINEARIZATION
---------------
-A = I, B = -I * dt: the error dynamics model assumes a deviation decays
-linearly under correction. README section 3.4 records this as a known,
-deliberate simplification for v1 — the practical ceiling is that a human
-athlete is the actuator and cannot respond to per-frame correction signals,
-so the MPC output is a training recommendation rather than a real-time
-command.
+LINEARISATION AND UNITS  (DEVLOG design gap 10 — closed here)
+-------------------------------------------------------------
+A = I, B = -I.  The error dynamics model assumes a deviation decays linearly
+under correction, and `u` is therefore a correction in DEGREES: applying u
+changes the deviation by exactly u.
+
+This is a CHANGE from the previous B = -I * dt, and the reason is the report
+contract. Under B = -I * dt the model was e_{k+1} = e_k - dt * u, which makes
+`u` a RATE (deg per frame), while pipeline.py published it straight into
+`recommended_correction` and README section 5 specifies a plain angle
+(`{"target": 145, "current": 118, "delta": 27}`). The two disagreed by a
+factor of fps, and the published number moved with the camera frame rate for
+an unchanged physical situation:
+
+    OLD (B = -I*dt), same 3 deg deviation, elbow:
+        fps  30   u = 10.95 deg     u*dt = 0.365 deg
+        fps  60   u =  7.68 deg     u*dt = 0.128 deg
+        fps 120   u =  4.31 deg     u*dt = 0.036 deg
+
+Removing dt from B also makes the horizon explicitly dimensionless, which is
+what config.py's own note about MPC_HORIZON already assumed: in v1 the output
+is a post-hoc training recommendation, not a per-frame command, so a horizon
+step is a step of the correction plan and not a video frame. Carrying dt in B
+contradicted that note.
+
+Two consequences worth knowing before quoting any number:
+
+  * The saturation threshold moves from 5.86 deg to ~27.7 deg of deviation
+    (DEVLOG design gap 9). Below it the recommendation carries a meaningful
+    magnitude; above it the first action pins at MPC_MAX_CORRECTION_DEG and
+    only its SIGN is informative. `solve_plan()` reports this per joint as
+    `saturated` rather than leaving the caller to infer it from the value.
+  * Cost weights still ORDER the joints correctly (elbow > knee > trunk at
+    equal error), but the magnitudes are much closer together than under the
+    old model, because control is cheap relative to state cost once dt is
+    gone. Q is a priority signal here, not a strong magnitude scaler.
+
+Set dt_in_dynamics=True to reproduce the old behaviour exactly, for
+comparison against results recorded before this change.
 
 RATE CONSTRAINT
 ----------------
 README's formal problem statement includes |du_k| <= MPC_MAX_RATE_DEG, but
-its own sample code in section 3.4 never implements it — only the magnitude
-bound |u_k| <= MPC_MAX_CORRECTION_DEG is enforced there. It is implemented
-here as a genuine SLSQP inequality constraint, since config.py already
-declares MPC_MAX_RATE_DEG and leaving it unenforced would be a silent gap
-between the documented formulation and the code, the same category of
-mistake this project has repeatedly had to close elsewhere.
+its own sample code in section 3.4 never implements it. It is a genuine SLSQP
+inequality constraint here, written as the two one-sided linear conditions
 
-SCOPE OF THIS FILE
--------------------
-This implements SwingMPC and validates it standalone against synthetic error
-vectors (see convergence_demo() and the CLI at the bottom) — the same
-strategy used for kalman_filter.py before its consumer stage existed.
+    MPC_MAX_RATE_DEG - du >= 0     and     MPC_MAX_RATE_DEG + du >= 0
 
-pipeline._stage_controlling(error_analyses) is deliberately NOT wired up in
-this change. Its real input shape depends on how trajectory_aligner.py will
-report DTW deviations (whole-swing? per-phase? a single "current" error at
-contact, per README's "current_error: joint angle deviation at CURRENT
-FRAME"?), which is still open — DEVLOG design gap 1 (the gate has no notion
-of phase) and design gap 4 (the `trunk` angle definition is unresolved) both
-bear on what "current_error" should mean here. What is solid regardless of
-how that resolves: the solver's math, its config wiring, and its
-convergence behaviour, which is what this file implements and validates.
+rather than as MPC_MAX_RATE_DEG - |du| >= 0. Both describe the same feasible
+set, but |du| is non-differentiable at du = 0 and the solver is started from
+u0 = zeros, which is exactly that kink — SLSQP estimates gradients by finite
+differences, so the constraint Jacobian is evaluated at the one point where
+it does not exist. The linear form has a constant Jacobian everywhere.
+
+Under the old B = -I * dt this constraint never bound (max |du| reached only
+2.9 of an allowed 5.0), so it was inert. Under B = -I it is active, and it is
+what shapes the ramp for large deviations.
+
+SCOPE
+------
+SwingMPC plus a standalone rollout (see rollout_demo() and the CLI at the
+bottom). pipeline._stage_controlling consumes solve_plan().
 """
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.optimize import minimize
@@ -65,6 +92,11 @@ from config import (
     MPC_R_WEIGHT,
     MPC_STATE_JOINTS,
 )
+
+
+# Tolerance for calling a control action "at the bound". Absolute, in degrees:
+# SLSQP lands on an active bound to solver precision, not exactly.
+_BOUND_TOLERANCE_DEG = 1e-4
 
 
 class SwingMPC:
@@ -81,42 +113,69 @@ class SwingMPC:
         horizon: int = MPC_HORIZON,
         dt: float = 1.0 / 30,
         joints: Tuple[str, ...] = MPC_STATE_JOINTS,
+        dt_in_dynamics: bool = False,
     ):
+        """
+        dt: retained for the dt_in_dynamics=True comparison path and for
+            callers that still pass the clip fps. It does NOT affect the
+            default dynamics — see the module docstring on units.
+        dt_in_dynamics: reproduce the pre-design-gap-10 model (B = -I * dt,
+            output is a rate). Off by default.
+        """
         self.N = horizon
         self.dt = dt
-        self.joints = joints
-        self.n = len(joints)
+        self.joints = tuple(joints)
+        self.n = len(self.joints)
+        self.dt_in_dynamics = dt_in_dynamics
 
         # Diagonal, built from the config dict in `joints` order — never a
         # bare positional list. See module docstring.
-        self.Q = np.diag([MPC_Q_WEIGHTS[j] for j in joints])
+        self.Q = np.diag([MPC_Q_WEIGHTS[j] for j in self.joints])
         self.R = np.eye(self.n) * MPC_R_WEIGHT
 
-    def solve(
+    # ----------------------------------------------------------------------
+    # Core solve
+    # ----------------------------------------------------------------------
+
+    def _default_B(self, step_dt: float) -> np.ndarray:
+        scale = step_dt if self.dt_in_dynamics else 1.0
+        return -np.eye(self.n) * scale
+
+    def solve_sequence(
         self,
         current_error,
         A: Optional[np.ndarray] = None,
         B: Optional[np.ndarray] = None,
         dt: Optional[float] = None,
-    ) -> np.ndarray:
+    ) -> Tuple[np.ndarray, object]:
         """
-        Solve the constrained finite-horizon optimisation and return only the
-        first step of the optimal sequence (receding horizon).
+        Solve the constrained finite-horizon optimisation and return the WHOLE
+        optimal sequence, shape (N, n), together with the raw scipy result.
+
+        Only the first row is ever published as a recommendation; the rest is
+        what makes `predicted_improvement` computable, so it is returned
+        rather than discarded inside solve().
 
         current_error: (n,) deviation vector, one entry per joint in
             self.joints, in DEGREES, ordered to match self.joints.
-        A, B: linearised system matrices. Default A=I, B=-I*dt if not
-            supplied — passing them explicitly is what a future data-driven
-            A/B (README section 10, v2 system identification) would use.
-        dt: overrides self.dt for this call only (does not mutate self.dt),
-            so a caller can pass the real clip fps at solve time.
+        A, B: linearised system matrices. Default A = I, B = -I — passing
+            them explicitly is what a future data-driven A/B (README
+            section 10, v2 system identification) would use.
+        dt: only meaningful when dt_in_dynamics=True.
         """
         current_error = np.asarray(current_error, dtype=float).reshape(self.n)
+        if not np.all(np.isfinite(current_error)):
+            raise ValueError(
+                f"current_error contains non-finite values: {current_error}. "
+                "A NaN here would be carried silently through the solver into "
+                "a published correction."
+            )
+
         step_dt = dt if dt is not None else self.dt
         if A is None:
             A = np.eye(self.n)
         if B is None:
-            B = -np.eye(self.n) * step_dt
+            B = self._default_B(step_dt)
 
         def cost(u_flat):
             u_seq = u_flat.reshape(self.N, self.n)
@@ -133,24 +192,33 @@ class SwingMPC:
         )
 
         constraints = []
-        if MPC_MAX_RATE_DEG is not None:
-            def rate_constraints(u_flat):
-                u_seq = u_flat.reshape(self.N, self.n)
-                diffs = np.diff(u_seq, axis=0)  # (N-1, n)
-                return MPC_MAX_RATE_DEG - np.abs(diffs).flatten()  # SLSQP: g(x) >= 0
+        if MPC_MAX_RATE_DEG is not None and self.N > 1:
+            def rate_upper(u_flat):
+                d = np.diff(u_flat.reshape(self.N, self.n), axis=0)
+                return (MPC_MAX_RATE_DEG - d).ravel()
 
-            constraints.append({"type": "ineq", "fun": rate_constraints})
+            def rate_lower(u_flat):
+                d = np.diff(u_flat.reshape(self.N, self.n), axis=0)
+                return (MPC_MAX_RATE_DEG + d).ravel()
+
+            constraints.append({"type": "ineq", "fun": rate_upper})
+            constraints.append({"type": "ineq", "fun": rate_lower})
 
         result = minimize(
             cost, u0, method="SLSQP", bounds=bounds, constraints=constraints
         )
-        # result.success is not checked, matching README's original design.
-        # In practice this converges reliably on the convex-ish quadratic
-        # cost with linear constraints (see convergence_demo). A more
-        # defensive version would fall back to u=0 on failure rather than
-        # trust a non-converged result.x — future hardening, not done here.
-        optimal_u = result.x.reshape(self.N, self.n)
-        return optimal_u[0]
+        return result.x.reshape(self.N, self.n), result
+
+    def solve(
+        self,
+        current_error,
+        A: Optional[np.ndarray] = None,
+        B: Optional[np.ndarray] = None,
+        dt: Optional[float] = None,
+    ) -> np.ndarray:
+        """First step of the optimal sequence (receding horizon)."""
+        sequence, _ = self.solve_sequence(current_error, A=A, B=B, dt=dt)
+        return sequence[0]
 
     def solve_dict(
         self, current_error: Dict[str, float], dt: Optional[float] = None
@@ -160,59 +228,172 @@ class SwingMPC:
         correction = self.solve(vec, dt=dt)
         return {j: float(correction[i]) for i, j in enumerate(self.joints)}
 
+    # ----------------------------------------------------------------------
+    # Reporting
+    # ----------------------------------------------------------------------
+
+    def solve_plan(
+        self, current_error: Dict[str, float], dt: Optional[float] = None
+    ) -> Dict:
+        """
+        Everything the report layer needs from one solve.
+
+        Returns a dict with:
+          correction         {joint: first-step correction, degrees}
+          saturated          {joint: bool} — True means the action is pinned
+                             at MPC_MAX_CORRECTION_DEG and only its SIGN is
+                             informative (DEVLOG design gap 9)
+          sequence           list of {joint: u} over the whole horizon
+          predicted_error    list of {joint: e} over horizon+1 steps, the
+                             model's own rollout under the returned plan
+          residual           {joint: deviation remaining at the horizon end}
+          solver_ok          bool, from scipy's own convergence flag
+          solver_message     scipy's message, kept when solver_ok is False
+          model              "angle" (B = -I) or "rate" (B = -I*dt)
+
+        `solver_ok` is reported rather than raising, and rather than silently
+        falling back to u = 0. A zero fallback would publish "no correction
+        needed", which is a wrong-but-plausible number and precisely the
+        failure mode this project has had to close repeatedly (a missing
+        value that looks like a legitimate one). Surfacing the flag lets the
+        caller decide, and makes a non-converged solve visible in the stored
+        result instead of indistinguishable from a good one.
+        """
+        missing = [j for j in self.joints if j not in current_error]
+        if missing:
+            raise KeyError(
+                f"current_error is missing joints {missing}; "
+                f"expected all of {list(self.joints)}"
+            )
+
+        e0 = np.array([float(current_error[j]) for j in self.joints])
+        sequence, result = self.solve_sequence(e0, dt=dt)
+
+        step_dt = dt if dt is not None else self.dt
+        B = self._default_B(step_dt)
+
+        errors = [e0.copy()]
+        e = e0.copy()
+        for k in range(self.N):
+            e = e + B @ sequence[k]
+            errors.append(e.copy())
+
+        def as_dict(vec):
+            return {j: float(vec[i]) for i, j in enumerate(self.joints)}
+
+        limit = MPC_MAX_CORRECTION_DEG - _BOUND_TOLERANCE_DEG
+        return {
+            "correction": as_dict(sequence[0]),
+            "saturated": {
+                j: bool(abs(sequence[0][i]) >= limit)
+                for i, j in enumerate(self.joints)
+            },
+            "sequence": [as_dict(row) for row in sequence],
+            "predicted_error": [as_dict(vec) for vec in errors],
+            "residual": as_dict(errors[-1]),
+            "solver_ok": bool(result.success),
+            "solver_message": None if result.success else str(result.message),
+            "model": "rate" if self.dt_in_dynamics else "angle",
+        }
+
 
 # --------------------------------------------------------------------------
-# Standalone validation: closed-loop convergence
+# Standalone validation
 #
 # README section 7's Day 18 milestone is "notebook shows simulation
-# convergence curve" — repeatedly solving and applying the correction under
-# the SAME A=I, B=-I*dt model should drive a synthetic error toward zero.
-# This is the MPC equivalent of the Kalman RMSE check: it validates the
-# solver's math and config wiring without needing real DTW output, which
-# does not exist yet (blocker 2).
+# convergence curve". Note the wording is aspirational: under the OLD
+# B = -I*dt model the large-error trace was a saturation ramp, not a
+# convergence curve, because every joint sat pinned at the bound (DEVLOG
+# Day 11). Under B = -I the horizon removes the deviation completely, so the
+# rollout below distinguishes the two cases explicitly rather than declaring
+# success whenever the norm merely decreased.
 # --------------------------------------------------------------------------
 
 
-def convergence_demo(
+def rollout_demo(
     initial_error: Optional[Dict[str, float]] = None,
     steps: int = 20,
-    dt: float = 1.0 / 30,
-) -> list:
+    dt: float = 1.0 / 60,
+    dt_in_dynamics: bool = False,
+) -> List[Dict]:
     """
-    Simulate closed-loop correction: at each step, solve for the first
-    action, apply it under the same A=I, B=-I*dt model used internally, and
-    record the resulting error.
+    Simulate receding-horizon correction: at each step solve, apply only the
+    first action under the same model the solver used, and record the result.
 
-    Returns a list of per-step dicts: step, error (per joint), norm, action.
+    Returns a list of per-step dicts: step, error, norm, action, saturated.
     """
-    mpc = SwingMPC(dt=dt)
+    mpc = SwingMPC(dt=dt, dt_in_dynamics=dt_in_dynamics)
     if initial_error is None:
-        # Roughly the scale of a real deviation — README section 5's worked
-        # example uses a 27 deg contact-elbow delta.
-        initial_error = {"elbow": 27.0, "knee": -27.0, "trunk": 13.0}
+        # Roughly the scale of a real contact-phase deviation: the DTW
+        # notebook measured elbow +15.9, shoulder +17.0, trunk +4.3 on
+        # IMG_7718 swing 1 against the self-reference.
+        initial_error = {"elbow": 16.0, "knee": -8.0, "trunk": 4.0}
 
-    A = np.eye(mpc.n)
-    B = -np.eye(mpc.n) * dt
-
+    B = mpc._default_B(dt)
     e = np.array([initial_error[j] for j in mpc.joints])
+
     history = []
     for step in range(steps):
-        u = mpc.solve(e, dt=dt)
+        plan = mpc.solve_plan(
+            {j: float(e[i]) for i, j in enumerate(mpc.joints)}, dt=dt
+        )
+        u = np.array([plan["correction"][j] for j in mpc.joints])
         history.append({
             "step": step,
             "error": {j: float(e[i]) for i, j in enumerate(mpc.joints)},
             "norm": float(np.linalg.norm(e)),
-            "action": {j: float(u[i]) for i, j in enumerate(mpc.joints)},
+            "action": dict(plan["correction"]),
+            "saturated": dict(plan["saturated"]),
+            "solver_ok": plan["solver_ok"],
         })
-        e = A @ e + B @ u
+        e = e + B @ u
 
     history.append({
         "step": steps,
         "error": {j: float(e[i]) for i, j in enumerate(mpc.joints)},
         "norm": float(np.linalg.norm(e)),
         "action": None,
+        "saturated": None,
+        "solver_ok": True,
     })
     return history
+
+
+def saturation_threshold(
+    joint: str = "elbow",
+    dt: float = 1.0 / 60,
+    dt_in_dynamics: bool = False,
+    lo: float = 0.05,
+    hi: float = 90.0,
+    iterations: int = 20,
+) -> float:
+    """
+    Bisect the deviation at which this joint's first action pins at the bound.
+
+    Above the returned value the published magnitude carries no information
+    (DEVLOG design gap 9), so the report should present direction only. Kept
+    in code rather than in a notebook because it depends on MPC_Q_WEIGHTS,
+    MPC_R_WEIGHT, MPC_HORIZON and the bounds — it must be recomputed whenever
+    any of those change, and a number living only in a notebook will not be.
+    """
+    mpc = SwingMPC(dt=dt, dt_in_dynamics=dt_in_dynamics)
+    if joint not in mpc.joints:
+        raise KeyError(f"{joint!r} not in MPC_STATE_JOINTS {list(mpc.joints)}")
+
+    def pinned(magnitude: float) -> bool:
+        error = {j: 0.0 for j in mpc.joints}
+        error[joint] = magnitude
+        return mpc.solve_plan(error, dt=dt)["saturated"][joint]
+
+    if not pinned(hi):
+        return float("inf")  # never saturates in the searched range
+    for _ in range(iterations):
+        mid = (lo + hi) / 2.0
+        if pinned(mid):
+            hi = mid
+        else:
+            lo = mid
+    return hi
 
 
 # --------------------------------------------------------------------------
@@ -222,27 +403,74 @@ def convergence_demo(
 if __name__ == "__main__":
     import argparse
 
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--elbow", type=float, default=27.0)
-    ap.add_argument("--knee", type=float, default=-27.0)
-    ap.add_argument("--trunk", type=float, default=13.0)
+    ap = argparse.ArgumentParser(description="SwingMPC standalone check")
+    ap.add_argument("--elbow", type=float, default=16.0)
+    ap.add_argument("--knee", type=float, default=-8.0)
+    ap.add_argument("--trunk", type=float, default=4.0)
     ap.add_argument("--steps", type=int, default=20)
+    ap.add_argument("--fps", type=float, default=60.0)
+    ap.add_argument(
+        "--rate-model",
+        action="store_true",
+        help="reproduce the pre-design-gap-10 B = -I*dt model for comparison",
+    )
     args = ap.parse_args()
 
-    history = convergence_demo(
-        {"elbow": args.elbow, "knee": args.knee, "trunk": args.trunk},
-        steps=args.steps,
+    dt = 1.0 / args.fps
+    initial = {"elbow": args.elbow, "knee": args.knee, "trunk": args.trunk}
+
+    mpc = SwingMPC(dt=dt, dt_in_dynamics=args.rate_model)
+    print(f"model        : {'rate (B=-I*dt)' if args.rate_model else 'angle (B=-I)'}")
+    print(f"state joints : {mpc.joints}")
+    print(f"Q weights    : {MPC_Q_WEIGHTS}")
+    print(f"bounds       : |u| <= {MPC_MAX_CORRECTION_DEG} deg, "
+          f"|du| <= {MPC_MAX_RATE_DEG} deg/step")
+    print(f"horizon      : {mpc.N} steps"
+          + (f"   dt: {dt:.5f} s" if args.rate_model else "   (dimensionless)"))
+
+    print("\nsaturation thresholds (magnitude meaningless above these):")
+    for joint in mpc.joints:
+        threshold = saturation_threshold(
+            joint, dt=dt, dt_in_dynamics=args.rate_model
+        )
+        print(f"  {joint:<8} {threshold:7.2f} deg")
+
+    history = rollout_demo(
+        initial, steps=args.steps, dt=dt, dt_in_dynamics=args.rate_model
     )
 
-    print(f"{'step':>4s} {'norm':>8s}  elbow    knee    trunk")
+    header = f"{'step':>4s} {'norm':>8s}  " + "  ".join(
+        f"{j:>7s}" for j in mpc.joints
+    )
+    print("\n" + header)
     for h in history:
-        e = h["error"]
-        print(f"{h['step']:4d} {h['norm']:8.3f}  "
-              f"{e['elbow']:6.2f}  {e['knee']:6.2f}  {e['trunk']:6.2f}")
+        row = "  ".join(f"{h['error'][j]:7.2f}" for j in mpc.joints)
+        pin = ""
+        if h["saturated"] and any(h["saturated"].values()):
+            pin = "  <- " + ",".join(
+                j for j in mpc.joints if h["saturated"][j]
+            ) + " at bound"
+        print(f"{h['step']:4d} {h['norm']:8.3f}  {row}{pin}")
 
-    print(f"\nStarting norm: {history[0]['norm']:.3f}")
-    print(f"Final norm   : {history[-1]['norm']:.3f}")
-    if history[-1]["norm"] < history[0]["norm"]:
-        print("Converging — error norm decreased.")
+    start, final = history[0]["norm"], history[-1]["norm"]
+    print(f"\nStarting norm: {start:.3f}")
+    print(f"Final norm   : {final:.3f}   ({(1 - final / start) * 100:.1f}% removed)")
+
+    # A decreasing norm is NOT sufficient to call this convergence: a fully
+    # saturated controller also decreases the norm, by a fixed amount every
+    # step, in a straight line. Day 11 mislabelled exactly that as a
+    # convergence curve for two sessions. Distinguish the two.
+    ever_pinned = any(
+        h["saturated"] and any(h["saturated"].values()) for h in history[:-1]
+    )
+    if not all(h["solver_ok"] for h in history):
+        print("SOLVER DID NOT CONVERGE on at least one step — result untrusted.")
+    elif final < start * 0.02:
+        print("Converged — the horizon removed the deviation.")
+    elif ever_pinned:
+        print("SATURATED — the norm fell, but actions were pinned at the bound, "
+              "so this is a saturation ramp and not a convergence curve.")
+    elif final < start:
+        print("Converging — error norm decreased, no action at the bound.")
     else:
         print("NOT converging — check MPC_Q_WEIGHTS / MPC_R_WEIGHT tuning.")

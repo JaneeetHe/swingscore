@@ -14,11 +14,17 @@ Stage ENTRY PROGRESS is not defined here — models.STAGE_PROGRESS owns it, and
 numbers that disagreed with that table (entering FILTERING at 45 while the table
 said 40), so the meaning of the progress bar depended on which file you read.
 
-STATUS: perception is implemented. Filtering, alignment and control still raise
-NotImplementedError, so a full run ends as FAILED at the filtering stage. That
-is the expected Phase 2 outcome, not a bug — it proves the
-upload -> task row -> background task -> perception path works end to end.
-Pass stop_after=TaskStage.PERCEIVING to complete with perception-only results.
+STATUS: all four stages are implemented and run end to end (DEVLOG Day 10).
+Pass stop_after=TaskStage.PERCEIVING to skip Phase 3 and complete with
+perception-only results — a 4K clip costs minutes of MediaPipe time and there
+is no reason to spend it when only segmentation is being checked.
+
+The numbers downstream of _stage_aligning are only as meaningful as
+backend/reference/forehand.json. The active reference is a SELF-baseline
+(IMG_7718 swing 0), so dtw_distance and every MPC correction derived from it
+measure similarity to one of this player's own strokes, NOT correctness of
+technique. error_analysis["reference_id"] records which reference produced
+each number.
 """
 
 import traceback
@@ -101,11 +107,13 @@ def _stage_perceiving(video_path, on_progress=None):
 
 def _stage_filtering(raw_frames, fps):
     """
-    Kalman filter bank: 6 joints x 3 axes (x, y, z) = 18 filters.
+    Kalman filter bank: 8 joints x 3 axes (x, y, z) = 24 filters.
 
     Not 12 as README section 3.1 says — that figure predates the move to
-    pose_world_landmarks. The three axes must not share noise parameters; R on
-    z is higher than on x and y.
+    pose_world_landmarks, and 18 (6 joints) predates the Day 10 trunk
+    redefinition, which needs left_shoulder and left_hip tracked as well. The
+    three axes must not share noise parameters; R on z is higher than on x
+    and y.
 
     Returns: (filtered_frames, rmse)
     """
@@ -147,6 +155,16 @@ def _stage_aligning(filtered_frames, segments, side="right"):
     # look like a write that failed.
     reference_id = reference_doc.get("reference_id") or "unversioned"
 
+    # The reference's own contact sample, needed by _stage_controlling to pick
+    # the contact-aligned path step rather than averaging the whole path.
+    # load_reference_document() is the only place this is available: a bare
+    # load_reference() returns just the joint series and dropped these keys,
+    # which is the bug DEVLOG Day 11 found at this exact boundary.
+    reference_contact_index = reference_doc.get("contact_index")
+    reference_n_samples = reference_doc.get("n_samples")
+    if reference_n_samples is None and reference:
+        reference_n_samples = len(next(iter(reference.values())))
+
     results = []
     all_filtered = []
     for start, end in segments:
@@ -173,6 +191,8 @@ def _stage_aligning(filtered_frames, segments, side="right"):
             # First, because it is the only key that says what these numbers
             # were computed against.
             "reference_id": reference_id,
+            "reference_contact_index": reference_contact_index,
+            "reference_n_samples": reference_n_samples,
             "dtw_distance": alignment["distance"],
             "deviation_curve": alignment["deviation_curve"],
             "max_deviation": alignment["max_deviation"],
@@ -248,7 +268,7 @@ def _solve_with_timeout(mpc, current_error, timeout_seconds=10.0):
     blocking the caller forever.
     """
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    future = ex.submit(mpc.solve_dict, current_error)
+    future = ex.submit(mpc.solve_plan, current_error)
     try:
         result = future.result(timeout=timeout_seconds)
     except concurrent.futures.TimeoutError:
@@ -268,19 +288,113 @@ def _solve_with_timeout(mpc, current_error, timeout_seconds=10.0):
         return result
 
 
+# Half-width of the contact window, as a fraction of the reference's sample
+# count, applied to each side. At the reference's 200 samples this is +/-10
+# samples; over a ~2.7 s stroke that is ~0.27 s, which lands on the same scale
+# as design gap 1's sketched GATE_CONTACT_WINDOW_SECONDS = 0.25.
+#
+# Expressed as a FRACTION rather than a sample count so it survives a
+# reference rebuilt at a different n_samples — the same reasoning as Day 8's
+# seconds convention for frame-rate-dependent constants.
+#
+# Belongs in config.py alongside the other MPC constants; kept here only until
+# that edit is made, because config is the single source of truth for tunables
+# and a second home for one is how the two of them drift.
+CONTACT_WINDOW_FRACTION = 0.05
+
+
+def _contact_error(error, joints):
+    """
+    Deviation per joint at the CONTACT-aligned part of the alignment path.
+
+    README section 3.4 specifies "current_error: joint angle deviation at
+    CURRENT FRAME" — a single instant, and the instant that matters is
+    contact, where README section 3.3's primary constraint (elbow 130-150 deg)
+    and the largest MPC state weight (Q = 2.0, elbow) both live.
+
+    The previous implementation used the mean over the whole aligned path.
+    That is not a smaller version of this — it is a different number, and it
+    destroys the signal. The DTW notebook measured swing 1's elbow deviation
+    as BIPOLAR: about -10 deg early in the stroke and +16 deg at contact. Their
+    mean is near zero, so the controller received ~0.5 deg of error and
+    published ~1.2 deg of correction: not "the swing is good" but "the two
+    halves cancelled". Any phase-dependent fault, which is most real technique
+    faults, is invisible to a path mean.
+
+    The window rather than a single step, because the same notebook shows the
+    per-step deviation is noisy at the scale of a few degrees; the median over
+    the window is robust to a single bad step in a way one sample is not.
+
+    Falls back to the path mean, and SAYS SO in the returned metadata, when the
+    reference carries no contact index or the path does not reach it. A silent
+    fallback would leave two different quantities sharing one field name.
+
+    Returns: (current_error dict, anchor metadata dict)
+    """
+    curve = error.get("deviation_curve") or {}
+    path = error.get("alignment_path") or []
+    contact = error.get("reference_contact_index")
+    n_samples = error.get("reference_n_samples")
+
+    def by_mean(reason):
+        values = {
+            joint: float(np.mean(series)) if series else 0.0
+            for joint, series in curve.items()
+        }
+        return values, {"anchor": "path_mean", "fallback_reason": reason}
+
+    if not curve or not path:
+        return by_mean("no deviation curve or alignment path")
+    if contact is None:
+        return by_mean("reference carries no contact_index")
+
+    # path entries are (user_index, reference_index); the reference side is
+    # what the contact index is expressed in.
+    reference_steps = [int(pair[1]) for pair in path]
+    if not (min(reference_steps) <= contact <= max(reference_steps)):
+        return by_mean(
+            f"contact sample {contact} outside the aligned reference range "
+            f"[{min(reference_steps)}, {max(reference_steps)}]"
+        )
+
+    half = 5
+    if n_samples:
+        half = max(1, int(round(CONTACT_WINDOW_FRACTION * n_samples)))
+
+    steps = [k for k, j in enumerate(reference_steps) if abs(j - contact) <= half]
+    if not steps:
+        # A reference sample can be skipped by the warping path, so an exact
+        # match is not guaranteed even when contact is inside the range.
+        steps = [min(range(len(reference_steps)),
+                     key=lambda k: abs(reference_steps[k] - contact))]
+
+    values = {}
+    for joint, series in curve.items():
+        picked = [float(series[k]) for k in steps if k < len(series)]
+        values[joint] = float(np.median(picked)) if picked else 0.0
+
+    user_indices = [int(path[k][0]) for k in steps]
+    return values, {
+        "anchor": "contact",
+        "reference_contact_index": int(contact),
+        "window_half_samples": int(half),
+        "path_steps": [int(steps[0]), int(steps[-1])],
+        "user_frame_offsets": [min(user_indices), max(user_indices)],
+    }
+
+
 def _stage_controlling(error_analyses, fps, side="right"):
     """
     MPC correction target generation, one solve per swing.
 
-    current_error is the MEAN deviation per joint across the full aligned
-    path, not the deviation at a single contact frame. README section 3.4
-    literally says "current_error: joint angle deviation at CURRENT FRAME",
-    which implies a single instant (presumably contact) — but no phase
-    segmentation exists yet (DEVLOG design gap 1 is still open), so there is
-    no principled way to pick "the contact-aligned path step" over any other
-    step yet. The mean is a documented v1 simplification: once phase
-    segmentation exists, this should change to the deviation at the path
-    step aligned to the swing's peak_frame.
+    current_error is the deviation at the contact-aligned path window — see
+    _contact_error. This closes the half of DEVLOG design gap 1 that the
+    control stage depends on: the gate is still phase-blind, but the
+    controller is no longer averaging contact away.
+
+    fps is passed to SwingMPC even though the default (angle-unit) dynamics do
+    not use it, so that flipping dt_in_dynamics=True to reproduce pre-design-
+    gap-10 numbers needs no change at this call site.
 
     Returns: list of control output dicts, one per swing, in the same order
     as error_analyses.
@@ -290,11 +404,8 @@ def _stage_controlling(error_analyses, fps, side="right"):
     mpc = mpc_controller.SwingMPC(dt=1.0 / fps if fps else 1.0 / 30)
     outputs = []
     for error in error_analyses:
-        curve = error["deviation_curve"]
-        current_error = {
-            joint: float(np.mean(values)) if values else 0.0
-            for joint, values in curve.items()
-        }
+        current_error, anchor = _contact_error(error, mpc.joints)
+
         # A joint in MPC_STATE_JOINTS that DTW excluded (joints_excluded —
         # e.g. missing from the reference series) defaults to zero error
         # rather than raising: a correct v1 recommendation for the OTHER
@@ -302,19 +413,52 @@ def _stage_controlling(error_analyses, fps, side="right"):
         for joint in mpc.joints:
             current_error.setdefault(joint, 0.0)
 
-        correction = _solve_with_timeout(mpc, current_error)
+        plan = _solve_with_timeout(mpc, current_error)
+
         outputs.append({
+            # Named first because it is what the rest of this dict means:
+            # a correction anchored at contact and one averaged over the whole
+            # path are different quantities.
+            "anchor": anchor,
+            "model": plan["model"],
+            "solver_ok": plan["solver_ok"],
+            "solver_message": plan["solver_message"],
             "mpc_targets": {
                 joint: {
                     "current_deviation": current_error[joint],
-                    "recommended_correction": correction[joint],
+                    # Degrees of joint angle, not degrees per frame: B = -I,
+                    # so applying this value changes the deviation by exactly
+                    # this value (mpc_controller, design gap 10).
+                    "recommended_correction": plan["correction"][joint],
+                    # True means the action is pinned at the bound and only
+                    # its SIGN is informative (design gap 9). The report must
+                    # present direction only for these.
+                    "saturated": plan["saturated"][joint],
                 }
                 for joint in mpc.joints
             },
+            # Sorted by the size of the deviation rather than by the
+            # Q-weighted cost the solver actually minimises: this list is
+            # shown to a player, and "your biggest error" is the ordering a
+            # player can act on. Q's ordering is already visible in the
+            # correction magnitudes.
             "priority": sorted(
                 mpc.joints, key=lambda j: abs(current_error[j]), reverse=True
             ),
-            "predicted_improvement": {},
+            # README section 3.6 Layer 3's "predicted improvement curve if
+            # targets are followed". This is the MODEL's own rollout under the
+            # returned plan, so it is a statement about the controller, not a
+            # prediction about the athlete — under A = I, B = -I it necessarily
+            # reaches zero, which is a property of the linearisation and not
+            # evidence about anything.
+            "predicted_improvement": {
+                "per_joint": plan["predicted_error"],
+                "norm": [
+                    float(np.linalg.norm([step[j] for j in mpc.joints]))
+                    for step in plan["predicted_error"]
+                ],
+                "horizon": mpc.N,
+            },
         })
     return outputs
 
