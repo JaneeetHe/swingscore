@@ -31,6 +31,7 @@ import traceback
 from typing import Optional
 import numpy as np
 import concurrent.futures
+from config import CONTACT_SMOOTHING_STEPS, CONTACT_WINDOW_FRACTION
 from database import SessionLocal
 from models import (
     PERCEIVE_PROGRESS_END,
@@ -288,19 +289,35 @@ def _solve_with_timeout(mpc, current_error, timeout_seconds=10.0):
         return result
 
 
-# Half-width of the contact window, as a fraction of the reference's sample
-# count, applied to each side. At the reference's 200 samples this is +/-10
-# samples; over a ~2.7 s stroke that is ~0.27 s, which lands on the same scale
-# as design gap 1's sketched GATE_CONTACT_WINDOW_SECONDS = 0.25.
-#
-# Expressed as a FRACTION rather than a sample count so it survives a
-# reference rebuilt at a different n_samples — the same reasoning as Day 8's
-# seconds convention for frame-rate-dependent constants.
-#
-# Belongs in config.py alongside the other MPC constants; kept here only until
-# that edit is made, because config is the single source of truth for tunables
-# and a second home for one is how the two of them drift.
-CONTACT_WINDOW_FRACTION = 0.05
+# CONTACT_WINDOW_FRACTION and CONTACT_SMOOTHING_STEPS live in config.py, which
+# records how each was chosen from measured curves rather than argued for.
+# They are imported rather than redeclared here: main.py once redeclared
+# UPLOAD_DIR and MAX_UPLOAD_BYTES locally, which made config only nominally the
+# single source of truth, and this is the same mistake one module over.
+
+
+def _smoothed(values):
+    """Moving average, used only to stop a single bad step being crowned."""
+    array = np.asarray(values, dtype=float)
+    if array.size < CONTACT_SMOOTHING_STEPS:
+        return array
+    kernel = np.ones(CONTACT_SMOOTHING_STEPS) / CONTACT_SMOOTHING_STEPS
+    return np.convolve(array, kernel, mode="same")
+
+
+def _signed_extremum(values):
+    """
+    The value furthest from zero, WITH its sign, and its index.
+
+    Signed rather than absolute because the sign is the actionable half: an
+    elbow 16 deg over the reference and one 16 deg under it call for opposite
+    corrections, and MPC consumes a signed error.
+    """
+    array = np.asarray(values, dtype=float)
+    if array.size == 0:
+        return 0.0, None
+    index = int(np.argmax(np.abs(array)))
+    return float(array[index]), index
 
 
 def _contact_error(error, joints):
@@ -321,9 +338,25 @@ def _contact_error(error, joints):
     halves cancelled". Any phase-dependent fault, which is most real technique
     faults, is invisible to a path mean.
 
-    The window rather than a single step, because the same notebook shows the
-    per-step deviation is noisy at the scale of a few degrees; the median over
-    the window is robust to a single bad step in a way one sample is not.
+    Aggregation is the SMOOTHED SIGNED EXTREMUM over the window, not the mean
+    and not the median. Measured on all three swings of IMG_7718: the
+    contact-phase deviation is a 5-6 step peak, not a plateau and not a
+    single-step spike. A median over the window averages the peak away
+    (swing 1's elbow: median 2.63 against a true peak of 15.93). A raw
+    extremum would crown one noisy step; smoothing first is the check that the
+    peak has width — the smoothed value retains 82-88% of the raw extremum on
+    all three swings, where a one-step artefact would drop to about a third.
+
+    NOISE FLOOR, which the caller must not forget. The active reference is
+    built from swing 0 of this same clip, so swing 0's deviation against it is
+    an identity residual and should be zero. It is not: it reads about 7-8 deg
+    at elbow and shoulder, peaking at the same place as the other two swings.
+    That is the cost of resampling a 160-frame segment to 200 samples, and it
+    concentrates where the angle changes fastest, which is just after contact.
+    So roughly 7-8 deg is the per-joint floor at contact on this footage, and a
+    deviation below it says nothing. Reported alongside the value rather than
+    silently thresholded, because the floor is a property of THIS reference and
+    would have to be re-measured for another one.
 
     Falls back to the path mean, and SAYS SO in the returned metadata, when the
     reference carries no contact index or the path does not reach it. A silent
@@ -369,17 +402,38 @@ def _contact_error(error, joints):
                      key=lambda k: abs(reference_steps[k] - contact))]
 
     values = {}
+    peaks = {}
     for joint, series in curve.items():
         picked = [float(series[k]) for k in steps if k < len(series)]
-        values[joint] = float(np.median(picked)) if picked else 0.0
+        if not picked:
+            values[joint] = 0.0
+            continue
+        value, offset = _signed_extremum(_smoothed(picked))
+        values[joint] = value
+        if offset is not None:
+            step = steps[offset]
+            peaks[joint] = {
+                "path_step": int(step),
+                "user_frame_offset": int(path[step][0]),
+                "reference_sample": int(reference_steps[step]),
+                # Unsmoothed value at the same step, so the report can show how
+                # much of the number came from the smoothing.
+                "raw": float(series[step]) if step < len(series) else None,
+            }
 
     user_indices = [int(path[k][0]) for k in steps]
     return values, {
         "anchor": "contact",
+        "aggregation": f"signed extremum of a {CONTACT_SMOOTHING_STEPS}-step "
+                       f"moving average",
         "reference_contact_index": int(contact),
         "window_half_samples": int(half),
         "path_steps": [int(steps[0]), int(steps[-1])],
         "user_frame_offsets": [min(user_indices), max(user_indices)],
+        # Where each joint's extremum actually landed. A mis-anchored window is
+        # only detectable by comparing this against the swing's own peak_frame,
+        # so it has to be persisted rather than recomputed.
+        "peak_by_joint": peaks,
     }
 
 

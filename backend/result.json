@@ -1,5 +1,5 @@
 {
-  "task_id": "badff27a-7a75-4f99-afd3-96ed093ca2f9",
+  "task_id": "7d3a474a-cc84-444b-8a83-d0b0e2895be9",
   "status": "completed",
   "swing_count": 3,
   "consistency_score": 87.99118374379675,
@@ -1373,6 +1373,8 @@
       },
       "error_analysis": {
         "reference_id": "img7718-s0_20260821_f94-253_c154_n200_0fa37a95",
+        "reference_contact_index": 75,
+        "reference_n_samples": 200,
         "dtw_distance": 29.412313983694684,
         "deviation_curve": {
           "elbow": [
@@ -3044,26 +3046,117 @@
         }
       },
       "control_output": {
+        "anchor": {
+          "anchor": "contact",
+          "reference_contact_index": 75,
+          "window_half_samples": 10,
+          "path_steps": [
+            66,
+            87
+          ],
+          "user_frame_offsets": [
+            53,
+            69
+          ]
+        },
+        "model": "angle",
+        "solver_ok": true,
+        "solver_message": null,
         "mpc_targets": {
           "elbow": {
-            "current_deviation": 0.08460089067405814,
-            "recommended_correction": 0.21633477647826266
+            "current_deviation": 0.02104970747649304,
+            "recommended_correction": 0.020054386443385495,
+            "saturated": false
           },
           "knee": {
-            "current_deviation": -0.08670172530992482,
-            "recommended_correction": -0.17268771396784852
+            "current_deviation": 0.4938522204962368,
+            "recommended_correction": 0.4647002360583444,
+            "saturated": false
           },
           "trunk": {
-            "current_deviation": 0.03320362240669331,
-            "recommended_correction": 0.04578402487810598
+            "current_deviation": 0.2661382429894328,
+            "recommended_correction": 0.24379609735861096,
+            "saturated": false
           }
         },
         "priority": [
           "knee",
-          "elbow",
-          "trunk"
+          "trunk",
+          "elbow"
         ],
-        "predicted_improvement": {}
+        "predicted_improvement": {
+          "per_joint": [
+            {
+              "elbow": 0.02104970747649304,
+              "knee": 0.4938522204962368,
+              "trunk": 0.2661382429894328
+            },
+            {
+              "elbow": 0.0009953210331075449,
+              "knee": 0.02915198443789241,
+              "trunk": 0.02234214563082182
+            },
+            {
+              "elbow": 7.021835413888546e-05,
+              "knee": 0.0017140718261390159,
+              "trunk": 0.0018762910950724625
+            },
+            {
+              "elbow": -1.4717807685545075e-05,
+              "knee": 0.00011587378941883397,
+              "trunk": 0.0001564712703592962
+            },
+            {
+              "elbow": -3.636647162394367e-05,
+              "knee": 1.2735841279449688e-05,
+              "trunk": -1.4881119509764263e-05
+            },
+            {
+              "elbow": -9.002666514387711e-06,
+              "knee": -1.913648482306608e-05,
+              "trunk": 2.6693583761458874e-05
+            },
+            {
+              "elbow": 2.3994592664872085e-05,
+              "knee": 1.977332500858908e-05,
+              "trunk": 9.100012018530869e-06
+            },
+            {
+              "elbow": 2.65380438982577e-05,
+              "knee": 1.1218506187215556e-05,
+              "trunk": 8.767395147829299e-07
+            },
+            {
+              "elbow": 2.0170672178451285e-06,
+              "knee": -1.2784637080822604e-05,
+              "trunk": 3.1984983623129572e-06
+            },
+            {
+              "elbow": -2.2867284425648317e-05,
+              "knee": 1.175373115598021e-05,
+              "trunk": -7.114516406841442e-06
+            },
+            {
+              "elbow": -2.2865465853909578e-05,
+              "knee": 1.1755549727718948e-05,
+              "trunk": -7.112697835102705e-06
+            }
+          ],
+          "norm": [
+            0.5613935074931059,
+            0.03674235065989815,
+            0.0025423298597683454,
+            0.00019526035794600226,
+            4.130580624239553e-05,
+            3.40558434014302e-05,
+            3.239652879223072e-05,
+            2.8825185640256127e-05,
+            1.3332137758940554e-05,
+            2.667731689645295e-05,
+            2.667607446028468e-05
+          ],
+          "horizon": 10
+        }
       },
       "score": {}
     },
@@ -4389,6 +4482,8 @@
       },
       "error_analysis": {
         "reference_id": "img7718-s0_20260821_f94-253_c154_n200_0fa37a95",
+        "reference_contact_index": 75,
+        "reference_n_samples": 200,
         "dtw_distance": 101.50311703100903,
         "deviation_curve": {
           "elbow": [
@@ -6220,26 +6315,117 @@
         }
       },
       "control_output": {
+        "anchor": {
+          "anchor": "contact",
+          "reference_contact_index": 75,
+          "window_half_samples": 10,
+          "path_steps": [
+            71,
+            92
+          ],
+          "user_frame_offsets": [
+            55,
+            68
+          ]
+        },
+        "model": "angle",
+        "solver_ok": true,
+        "solver_message": null,
         "mpc_targets": {
           "elbow": {
-            "current_deviation": -0.468994963051884,
-            "recommended_correction": -1.199069104916355
+            "current_deviation": 2.6326466247311373,
+            "recommended_correction": 2.512788614689261,
+            "saturated": false
           },
           "knee": {
-            "current_deviation": -0.6223024464069472,
-            "recommended_correction": -1.2392295806557507
+            "current_deviation": 0.11374235020970502,
+            "recommended_correction": 0.10711189554213486,
+            "saturated": false
           },
           "trunk": {
-            "current_deviation": -0.2527253916073808,
-            "recommended_correction": -0.3484063156113616
+            "current_deviation": 2.5255646936042524,
+            "recommended_correction": 2.3135517133753236,
+            "saturated": false
           }
         },
         "priority": [
-          "knee",
           "elbow",
-          "trunk"
+          "trunk",
+          "knee"
         ],
-        "predicted_improvement": {}
+        "predicted_improvement": {
+          "per_joint": [
+            {
+              "elbow": 2.6326466247311373,
+              "knee": 0.11374235020970502,
+              "trunk": 2.5255646936042524
+            },
+            {
+              "elbow": 0.11985801004187646,
+              "knee": 0.00663045466757016,
+              "trunk": 0.21201298022892878
+            },
+            {
+              "elbow": 0.005481260372625002,
+              "knee": 0.00032759648519054777,
+              "trunk": 0.01785109242885377
+            },
+            {
+              "elbow": 0.00029293252596853964,
+              "knee": 5.000940555789711e-05,
+              "trunk": 0.0014439714635184689
+            },
+            {
+              "elbow": -4.5523044803612105e-05,
+              "knee": 9.02363286281584e-05,
+              "trunk": 3.700045883987444e-05
+            },
+            {
+              "elbow": -1.2895078464814416e-05,
+              "knee": 4.391120343176928e-05,
+              "trunk": -2.532595774185065e-05
+            },
+            {
+              "elbow": 8.136374476659951e-05,
+              "knee": -5.091994105495796e-05,
+              "trunk": 6.710821266928262e-05
+            },
+            {
+              "elbow": -2.1578161754764547e-05,
+              "knee": -8.053202312150258e-05,
+              "trunk": 7.54520347165588e-05
+            },
+            {
+              "elbow": -7.23656039296209e-05,
+              "knee": -1.347836076704579e-05,
+              "trunk": 7.41672903350064e-06
+            },
+            {
+              "elbow": 4.7611744260223196e-05,
+              "knee": 6.768436731064465e-05,
+              "trunk": -6.115213780006751e-05
+            },
+            {
+              "elbow": 0.00030148414419493255,
+              "knee": 6.768436731064465e-05,
+              "trunk": -5.7670749734508995e-05
+            }
+          ],
+          "norm": [
+            3.6499647388049956,
+            0.24363786504944054,
+            0.018676537035357994,
+            0.0014742333576711092,
+            0.00010762888351572694,
+            5.2305649513049276e-05,
+            0.00011711708486446547,
+            0.00011244569069388922,
+            7.398280009990008e-05,
+            0.00010289623767301507,
+            0.00031432432001697467
+          ],
+          "horizon": 10
+        }
       },
       "score": {}
     },
@@ -7557,6 +7743,8 @@
       },
       "error_analysis": {
         "reference_id": "img7718-s0_20260821_f94-253_c154_n200_0fa37a95",
+        "reference_contact_index": 75,
+        "reference_n_samples": 200,
         "dtw_distance": 94.8018934202276,
         "deviation_curve": {
           "elbow": [
@@ -9324,26 +9512,117 @@
         }
       },
       "control_output": {
+        "anchor": {
+          "anchor": "contact",
+          "reference_contact_index": 75,
+          "window_half_samples": 10,
+          "path_steps": [
+            74,
+            95
+          ],
+          "user_frame_offsets": [
+            56,
+            69
+          ]
+        },
+        "model": "angle",
+        "solver_ok": true,
+        "solver_message": null,
         "mpc_targets": {
           "elbow": {
-            "current_deviation": -0.31996001877718677,
-            "recommended_correction": -0.8178036174863816
+            "current_deviation": 1.4469228255376976,
+            "recommended_correction": 1.3809785904193799,
+            "saturated": false
           },
           "knee": {
-            "current_deviation": -0.6265825130125381,
-            "recommended_correction": -1.2477282854195983
+            "current_deviation": -2.6351503802810328,
+            "recommended_correction": -2.47955785146575,
+            "saturated": false
           },
           "trunk": {
-            "current_deviation": -0.6108155896375679,
-            "recommended_correction": -0.842268330330497
+            "current_deviation": 2.9522470571790222,
+            "recommended_correction": 2.704550792848534,
+            "saturated": false
           }
         },
         "priority": [
-          "knee",
           "trunk",
+          "knee",
           "elbow"
         ],
-        "predicted_improvement": {}
+        "predicted_improvement": {
+          "per_joint": [
+            {
+              "elbow": 1.4469228255376976,
+              "knee": -2.6351503802810328,
+              "trunk": 2.9522470571790222
+            },
+            {
+              "elbow": 0.0659442351183177,
+              "knee": -0.15559252881528263,
+              "trunk": 0.24769626433048808
+            },
+            {
+              "elbow": 0.002972240906621723,
+              "knee": -0.009191695027422508,
+              "trunk": 0.020738021510469135
+            },
+            {
+              "elbow": 0.00011872912054947853,
+              "knee": -0.0004960611613704802,
+              "trunk": 0.0017888394685108382
+            },
+            {
+              "elbow": 5.376664446083061e-05,
+              "knee": -1.9111330609979267e-05,
+              "trunk": 0.00022007827417116848
+            },
+            {
+              "elbow": -1.6979375902392385e-05,
+              "knee": -5.058833023881444e-05,
+              "trunk": -7.539925055048387e-06
+            },
+            {
+              "elbow": -2.8932677841272438e-05,
+              "knee": -6.556737496959969e-06,
+              "trunk": -3.462693329039893e-05
+            },
+            {
+              "elbow": 2.6134315986787196e-05,
+              "knee": 3.600955547486973e-05,
+              "trunk": -2.6413238086297103e-05
+            },
+            {
+              "elbow": 1.0378066617293666e-05,
+              "knee": 7.401337951265042e-06,
+              "trunk": 5.236356616582607e-06
+            },
+            {
+              "elbow": -1.3899490548334036e-05,
+              "knee": -1.8194881506786777e-05,
+              "trunk": 2.3360268115456425e-05
+            },
+            {
+              "elbow": -1.088482840103191e-05,
+              "knee": -2.955367915181227e-05,
+              "trunk": 2.6624716063857346e-05
+            }
+          ],
+          "norm": [
+            4.2134743236881675,
+            0.2998518242928556,
+            0.02287765306260281,
+            0.001860139759262411,
+            0.0002273555404568389,
+            5.3891825281964955e-05,
+            4.559731530220432e-05,
+            5.174311262185894e-05,
+            1.3780547913557351e-05,
+            3.27101158202665e-05,
+            4.1240452788605476e-05
+          ],
+          "horizon": 10
+        }
       },
       "score": {}
     }

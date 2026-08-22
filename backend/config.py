@@ -350,20 +350,36 @@ SEGMENT_PEAK_STD_FACTOR = 1.5
 # below used to be a bare positional list whose meaning lived only in a
 # comment — a reordering in angles.py would have swapped the weights silently.
 #
-# UNRESOLVED: angles.py defines "trunk" as (right_shoulder, right_hip,
-# right_knee). Standing upright those three points are near-collinear by
-# construction, so that series sits near 180 deg — the definition working as
-# written, not a bug, but almost certainly not what README section 3.3 means
-# by trunk rotation. check_gate.py meanwhile reports a "shoulder" chain
-# (elbow-shoulder-hip). Settle which belongs in the state vector before any
-# MPC output is interpreted.
-MPC_STATE_JOINTS = ("elbow", "knee", "trunk")
+# The old "UNRESOLVED" note here is settled: trunk was redefined as the angle
+# between the shoulder line and the hip line (four points, two lines), which
+# is genuine rotation rather than the near-collinear three-point lean angle.
+# See angles.compute_trunk_rotation and the TRACKED_JOINTS note above.
+#
+# "shoulder" (the elbow-shoulder-hip chain) was ADDED to the state vector
+# after it turned out to carry the largest measured contact deviation while
+# being invisible to the controller: DTW aligned on four joints and MPC
+# consumed three. On IMG_7718 shoulder was the max_deviation joint in two of
+# the three swings (7.94 and 17.00 deg). A joint the analysis reports as the
+# worst fault and the controller cannot act on is not a defensible split.
+MPC_STATE_JOINTS = ("elbow", "shoulder", "knee", "trunk")
 
 # State cost, keyed by joint name so it cannot desynchronise from the order.
-# Elbow carries the largest weight because contact elbow angle is the primary
-# biomechanical constraint.
+#
+# Elbow keeps the largest weight because contact elbow angle is README section
+# 3.3's primary biomechanical constraint. Shoulder sits just below it: it
+# measures larger deviations in practice, but "measured largest" is not the
+# same as "matters most", and the constraint literature this project cites is
+# about the elbow. Knee and trunk keep their original relative order.
+#
+# These are PRIORITIES, not magnitude scalers. Under the B = -I dynamics the
+# solver nearly fully corrects every joint inside the horizon regardless of
+# weight, so Q sets the ORDER of the corrections and only weakly their size —
+# at an equal 3 deg error the four corrections span roughly 2.86 to 2.75 deg.
+# Under the old B = -I*dt model the same errors spanned 7.68 to 4.14, so any
+# intuition about Q's strength formed before that change no longer holds.
 MPC_Q_WEIGHTS = {
     "elbow": 2.0,
+    "shoulder": 1.75,
     "knee": 1.5,
     "trunk": 1.0,
 }
@@ -373,13 +389,90 @@ MPC_HORIZON = 10                 # N, prediction horizon in steps
 MPC_MAX_CORRECTION_DEG = 15.0    # |u_k| bound
 MPC_MAX_RATE_DEG = 5.0           # |du_k| bound
 
-# The horizon is in STEPS, not seconds, unlike every other duration here. In
-# v1 the MPC runs one step per frame, so 10 steps is 0.33 s at 30 fps and
-# 0.17 s at 60 fps. That is tolerable only because the v1 output is a
-# post-hoc training recommendation rather than a real-time command: horizon
-# length affects how much deviation is absorbed into the first step, not any
-# physical timing. If session-level MPC (README section 3.4, Direction 2) is
-# built, one step becomes one training session and this keeps its meaning.
+# The horizon is in STEPS, and those steps are DIMENSIONLESS. This used to be
+# an awkward exception to the seconds convention — the model carried
+# B = -I*dt, so a step was a video frame and 10 steps meant 0.33 s at 30 fps
+# but 0.17 s at 60 fps. That also made the published correction a RATE while
+# README section 5's result structure specifies a plain angle, so the same
+# swing shot at a different frame rate produced a different recommendation
+# (10.95 / 7.68 / 4.31 deg at 30 / 60 / 120 fps for an unchanged 3 deg
+# deviation).
+#
+# B is now -I: u is a correction in DEGREES, applying it changes the deviation
+# by exactly that amount, and nothing here depends on fps. A step is a step of
+# the correction plan. If session-level MPC (README section 3.4, Direction 2)
+# is built, one step becomes one training session and this keeps its meaning.
+# mpc_controller.SwingMPC(dt_in_dynamics=True) reproduces the old model for
+# comparison against numbers recorded before the change.
+
+# Deviation above which the first action pins at MPC_MAX_CORRECTION_DEG, so
+# only its SIGN is informative. NOT a tunable — it is a CONSEQUENCE of the
+# weights, horizon and bounds above, and must be re-measured with
+# mpc_controller.saturation_threshold() whenever any of them changes. Recorded
+# here so the report layer has a number to compare against.
+#
+# Measured at the current settings: about 27.7 deg for every state joint (the
+# rate bound dominates, so Q barely moves it). Under the old B = -I*dt model
+# it was 5.86 deg for elbow, which is why every MPC output produced before the
+# self-reference existed was saturated and carried no magnitude.
+MPC_SATURATION_DEG = 27.7
+
+# --------------------------------------------------------------------------
+# Contact window (control input selection)
+# --------------------------------------------------------------------------
+
+# current_error for the MPC is the deviation at the CONTACT-aligned part of the
+# DTW path, not the mean over the whole path. The mean is not a smaller version
+# of the same thing: the contact-phase deviation is bipolar on real footage
+# (IMG_7718 swing 1's elbow runs about -10 deg early and +16 deg at contact),
+# so averaging reports near zero and the controller sees a swing with no fault.
+#
+# Half-width, each side, as a FRACTION of the reference's sample count rather
+# than a sample count, so it survives a reference rebuilt at a different
+# n_samples — the same reasoning as the seconds convention above.
+#
+# CHOSEN FROM MEASURED CURVES. probe_contact.py swept +/-2, 5, 10 and 20
+# samples across all three swings:
+#   * For a joint WITH a real contact fault the reported extremum does not
+#     depend on this constant at all — swing 1's elbow reads 15.93 at +/-5,
+#     +/-10 and +/-20 alike.
+#   * For a joint WITHOUT one it does. Swing 1's knee stays inside +/-3 deg,
+#     so the extremum picks the largest noise excursion and its SIGN flips
+#     between +/-5 (+1.69) and +/-10 (-2.30). +/-5 is the widest window at
+#     which every joint's sign is stable.
+# At the reference's 200 samples this is +/-5, about 11 path steps (~0.18 s).
+CONTACT_WINDOW_FRACTION = 0.025
+
+# Width of the moving average applied inside the window before the extremum is
+# taken. Odd, so it does not shift the series by half a step — the same
+# reasoning as odd_frames_from_seconds for the velocity signal.
+#
+# Its job is to stop one bad step being crowned, and it doubles as the test of
+# whether the peak is real: a genuine multi-step peak survives smoothing, a
+# single-step artefact drops to about a third. Measured on IMG_7718 the
+# smoothed value retains 82-88% of the raw extremum on all three swings, so
+# the contact peak is real structure roughly 5-6 steps wide.
+CONTACT_SMOOTHING_STEPS = 3
+
+# Per-joint noise floor for a contact-window deviation, in degrees.
+#
+# The active reference is built from swing 0 of IMG_7718, so swing 0 aligned
+# against it is an IDENTITY test and its deviation should be zero. It is not:
+# elbow reads 7.29 and shoulder 7.94, peaking at the same place as the other
+# two swings. That is the residual of resampling a 160-frame segment to 200
+# samples, and it concentrates where the angle changes fastest, which is just
+# after contact.
+#
+# So a contact deviation below this says nothing, and the report must not
+# present one as a fault. On the current data that makes every knee and trunk
+# reading (all within +/-5.8 deg) unusable, while swing 1's shoulder (17.0) and
+# elbow (15.9) sit at roughly twice the floor and are real.
+#
+# PROPERTY OF THIS REFERENCE, not of the method: it must be re-measured
+# whenever the reference changes, by running the identity swing through the
+# pipeline and reading its contact deviations. It is a placeholder for a proper
+# per-joint estimate, not a validated constant.
+CONTACT_NOISE_FLOOR_DEG = 8.0
 
 # --------------------------------------------------------------------------
 # Pipeline stages (must stay in sync with the frontend progress page)
