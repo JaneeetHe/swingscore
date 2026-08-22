@@ -241,9 +241,39 @@ class Task(Base):
                 "detection_rate": self.detection_rate,
                 **(self.perception_meta or {}),
             },
+            "summary": self.summary_detail(),
             "swings": [s.to_dict() for s in self.swings],
             "overlay_video_url": self.overlay_video_url,
         }
+
+    def summary_detail(self) -> dict[str, Any]:
+        """Video-level headline and its wording, derived at read time.
+
+        Same argument as consistency_detail below: a pure function of values
+        the swings already own, so storing it would create a second copy that
+        can fall out of step with the first, and the column could not be added
+        to an existing database without a migration create_all cannot perform.
+
+        Returns {} rather than raising if the swings have not been scored yet
+        — a perception-only run has no scores, and that is a normal state, not
+        an error.
+        """
+        scores = [s.score for s in self.swings if s.score]
+        if not scores:
+            return {}
+
+        import feedback
+        import scorer
+
+        pairs: list[float] = []
+        for swing in self.swings:
+            row = (swing.error_analysis or {}).get("pairwise_distances") or {}
+            for other, distance in row.items():
+                if distance is not None and int(other) > swing.swing_index:
+                    pairs.append(float(distance))
+
+        video_score = scorer.score_video(pairs, len(self.swings))
+        return feedback.build_summary(video_score, scores)
 
     def consistency_detail(self) -> dict[str, Any]:
         """Repeatability across this video's swings, derived at read time.
@@ -374,7 +404,29 @@ class Swing(Base):
             "error_analysis": self.error_analysis,
             "control_output": self.control_output,
             "score": self.score,
+            "feedback": self.feedback_detail(),
         }
+
+    def feedback_detail(self) -> dict[str, Any]:
+        """Three-layer structured feedback, derived at read time.
+
+        Not stored, for the reason given on Task.summary_detail. Returns {}
+        when this swing has no score yet, which is the normal state after a
+        perception-only run.
+        """
+        if not self.score:
+            return {}
+
+        import feedback
+
+        return feedback.build_swing_feedback(
+            self.swing_index,
+            self.state_estimation,
+            self.error_analysis,
+            self.control_output,
+            self.score,
+            self.task.perception_meta if self.task is not None else None,
+        )
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<Swing task={self.task_id[:8]} idx={self.swing_index} dtw={self.dtw_distance}>"

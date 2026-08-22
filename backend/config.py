@@ -454,25 +454,122 @@ CONTACT_WINDOW_FRACTION = 0.025
 # the contact peak is real structure roughly 5-6 steps wide.
 CONTACT_SMOOTHING_STEPS = 3
 
-# Per-joint noise floor for a contact-window deviation, in degrees.
+# Noise floor for a contact-window deviation, PER JOINT, in degrees.
 #
 # The active reference is built from swing 0 of IMG_7718, so swing 0 aligned
-# against it is an IDENTITY test and its deviation should be zero. It is not:
-# elbow reads 7.29 and shoulder 7.94, peaking at the same place as the other
-# two swings. That is the residual of resampling a 160-frame segment to 200
-# samples, and it concentrates where the angle changes fastest, which is just
-# after contact.
+# against it is an IDENTITY test and its deviation should be zero. It is not.
+# Measured (contact window, smoothed extremum, the same path the pipeline
+# takes):
 #
-# So a contact deviation below this says nothing, and the report must not
-# present one as a fault. On the current data that makes every knee and trunk
-# reading (all within +/-5.8 deg) unusable, while swing 1's shoulder (17.0) and
-# elbow (15.9) sit at roughly twice the floor and are real.
+#     elbow 6.67    shoulder 6.40    knee 1.49    trunk 0.60
 #
-# PROPERTY OF THIS REFERENCE, not of the method: it must be re-measured
-# whenever the reference changes, by running the identity swing through the
-# pipeline and reading its contact deviations. It is a placeholder for a proper
-# per-joint estimate, not a validated constant.
-CONTACT_NOISE_FLOOR_DEG = 8.0
+# That is the residual of resampling a 160-frame segment to 200 samples, and
+# it is NOT uniform across joints — it scales with how fast the angle is
+# changing at contact. Elbow and shoulder move fastest there and carry a floor
+# an order of magnitude above trunk's. A single scalar floor would therefore
+# be wrong in both directions at once: it would admit elbow noise as a fault
+# and reject genuine trunk signal.
+#
+# The consequence is counter-intuitive and worth stating, because the raw
+# magnitudes suggest the opposite. TRUNK IS THE CLEANEST SIGNAL HERE: its
+# deviations are only 3.3-3.7 deg but its floor is 0.6, so it sits 5-6x clear.
+# Knee at -3.56 against a 1.49 floor is 2.4x clear. Elbow at 12.99 against
+# 6.67 is only 1.9x, and swing 2's shoulder (8.37 against 6.40) is 1.3x, which
+# is marginal and should be presented as such.
+#
+# The floor peaks at the same reference samples as the faults do (77-79, just
+# past contact at 75), so the two are not independent and the ratio below is a
+# first-order read, not a significance test.
+#
+# PROPERTY OF THIS REFERENCE, not of the method. Re-measure whenever the
+# reference changes by running the identity swing through the pipeline and
+# reading its contact deviations — that is exactly how these were obtained.
+#
+# ROUNDED TO TWO DECIMALS, which means the baseline swing's own deviations sit
+# a hair either side of their own floor rather than exactly on it: its knee
+# landed at ratio 1.0024 and was classified "marginal", so the baseline stroke
+# recommended a correction to itself. scorer.score_swing therefore forces every
+# joint on the baseline swing to "noise" instead of relying on the comparison.
+# Adding decimals here would move that one case and not the principle.
+CONTACT_NOISE_FLOOR_DEG = {
+    "elbow": 6.67,
+    "shoulder": 6.40,
+    "knee": 1.49,
+    "trunk": 0.60,
+}
+
+# Fallback for a joint with no measured floor, e.g. one just added to
+# MPC_STATE_JOINTS. Deliberately the largest measured value rather than the
+# mean: an unmeasured joint should be treated as noisy until shown otherwise,
+# so the report stays silent rather than inventing a fault.
+CONTACT_NOISE_FLOOR_DEFAULT_DEG = 6.67
+
+# --------------------------------------------------------------------------
+# Scoring
+#
+# Everything here converts measured quantities into something presentable. The
+# conversions below are MEASURED; the presentation constants after them are
+# CHOICES, and are marked as such. Keeping the two kinds apart matters because
+# only the first kind survives a change of reference unexamined.
+# --------------------------------------------------------------------------
+
+# DTW distance per degree of joint-angle offset.
+#
+# Measured by injecting faults of known size into the reference and aligning
+# the result against the reference (dtw_alignment.ipynb, Day 11):
+#
+#     +5 deg elbow  -> 62.83     ratio 12.566
+#     +20 deg elbow -> 253.31    ratio 12.665
+#
+# The two ratios agree to 0.8%, so the relationship is linear through the
+# origin and a distance can be honestly reported as a number of degrees. The
+# +10-deg-on-all-joints case (observed 271.46) predicts 253.2 if faults
+# combine as an L2 norm over joints, which is 7% out — close enough to support
+# that reading, not close enough to rely on for multi-joint faults.
+#
+# REFERENCE-SPECIFIC. The scale depends on the reference's length, sample
+# count and joint set, so it must be re-derived whenever the reference
+# changes. It is not a property of DTW.
+DTW_DISTANCE_PER_DEGREE = 12.66
+
+# Self-alignment residual: swing 0 aligned against a reference built from
+# swing 0, which should be zero and is not. It is 29.41, or 2.32 deg
+# equivalent, because the 160-frame segment is resampled to 200 samples.
+#
+# This is the floor for a WHOLE-SWING distance, and is a different quantity
+# from CONTACT_NOISE_FLOOR_DEG above, which is the floor for a single joint
+# inside the contact window. Two distances closer together than this are
+# indistinguishable.
+DTW_NOISE_FLOOR = 29.41
+
+# PRESENTATION CHOICE, not a measurement: the degree-equivalent at which the
+# 0-100 score reaches zero.
+#
+# Anchored to README section 3.3's contact elbow band (130-150 deg), which is
+# 20 deg wide. A player whose swings vary by 15 deg equivalent is moving
+# across most of that band from one stroke to the next, which is a reasonable
+# place to put "no longer repeatable in any useful sense". There is no
+# population data behind it — n=1 player, 3 swings — and it should be revisited
+# the moment a second subject exists.
+SCORE_ZERO_AT_DEG = 15.0
+
+# Repeatability bands, in degree-equivalent. Named for what is actually
+# measured. README section 5's example uses "intermediate", which implies a
+# comparison against a population of players that this project does not have;
+# with a self-derived reference the only defensible claim is about how alike
+# a player's own strokes are.
+REPEATABILITY_LEVELS = (
+    (3.0, "highly repeatable"),   # at or near the 2.32 deg measurement floor
+    (8.0, "repeatable"),
+    (15.0, "variable"),
+    (float("inf"), "inconsistent"),
+)
+
+# Ratio to the per-joint noise floor at which a contact deviation is called
+# real rather than marginal. PRESENTATION CHOICE. 1.5 leaves swing 2's
+# shoulder (1.31x) marginal and swing 1's elbow (1.95x) clear, which matches
+# how those two read by eye on the deviation curves.
+CONTACT_SIGNIFICANCE_RATIO = 1.5
 
 # --------------------------------------------------------------------------
 # Pipeline stages (must stay in sync with the frontend progress page)

@@ -1,212 +1,148 @@
 # SwingScore Development Log
 
+**Current status:** Phase 3 complete. Perception, state estimation, alignment,
+control, scoring and feedback all run end to end on real tennis footage
+(`IMG_7718.mov`). Remaining: overlay rendering (Phase 4), frontend (Phase 4),
+deployment (Phase 6).
+
+**Reading this log:** each day records what was decided and what the evidence
+was, not what was typed. Live lists — design gaps, blockers, README
+corrections, reference record — are consolidated at the END of this file and
+supersede any copy inside a day entry.
+
+---
+
 ## Day 1 — Environment Setup
 **Status:** Complete
 
-### What was done
-- Created project folder and virtual environment (Python 3.11.4)
-- Installed core dependencies: mediapipe, opencv-python, numpy, scipy, dtaidistance
-- Verified MediaPipe with the Tasks API
-- Ran pose detection on a test video: 100% detection rate, 144/144 frames
-- Generated `output.mp4` with skeleton overlay to visually confirm joint tracking
+- Project folder, venv (Python 3.11.4), core dependencies installed.
+- MediaPipe verified via the **Tasks API** (`mp.solutions.pose` is deprecated
+  in 0.10.35). Pose detection on a test video: 144/144 frames.
+- Created `test_env.py`, `.gitignore`; `pose_landmarker.task` gitignored.
 
-### Files created
-- `test_env.py` — environment and MediaPipe validation script
-- `pose_landmarker.task` — MediaPipe model file (gitignored)
-- `.gitignore`
-
-### Notes
-- MediaPipe 0.10.35 uses the Tasks API — `mp.solutions.pose` is deprecated
-- Must use `.\venv\Scripts\pip3.11.exe` instead of `pip` on this machine
-- Always activate venv before running: `venv\Scripts\activate`
+**Gotchas**
+- Use `.\venv\Scripts\pip3.11.exe`, not bare `pip`, on this machine.
+- Always activate the venv first: `venv\Scripts\activate`.
 
 ---
 
 ## Day 2 — Project Structure
 **Status:** Complete
 
-Created the full directory structure (`backend/`, `frontend/`, `notebooks/`,
-`uploads/`, `backend/reference/`) and all empty backend files: `main.py`,
-`analyzer.py`, `kalman_filter.py`, `trajectory_aligner.py`, `mpc_controller.py`,
-`scorer.py`, `feedback.py`, `models.py`, `requirements.txt`.
+Full directory tree (`backend/`, `frontend/`, `notebooks/`, `uploads/`,
+`backend/reference/`) plus empty backend modules.
 
 ---
 
 ## Day 3–5 — Backend Foundation (Phase 1)
 **Status:** Complete — milestone passed ahead of schedule
 
-### What was done
-- Identified four gaps in the Day 2 structure and filled them: no DB session
-  module, no response schemas, no pipeline orchestrator, no central config
-- Implemented the `Task` model, the three API endpoints, and `/health`
-- Verified the full request path through Swagger UI at `/docs`
-
 ### Files created
-- `backend/config.py` — all filesystem paths (absolute, via `pathlib`) and all
-  tunable algorithm constants. Single source of truth for parameter changes.
-- `backend/database.py` — engine, `SessionLocal`, `Base`, `get_db()`. Holds no
-  table definitions, which avoids a circular import with `main.py`.
-- `backend/models.py` — `Task` table. Stores the whole analysis result as a JSON
-  blob in `result_json` rather than normalising swings into relational tables:
-  results are written once and read whole, so joins would buy nothing.
-- `backend/schemas.py` — Pydantic request/response models mirroring README §5.
+- `config.py` — all filesystem paths (absolute, via `pathlib`) and all tunable
+  algorithm constants. Single source of truth.
+- `database.py` — engine, `SessionLocal`, `Base`, `get_db()`. No table
+  definitions, which avoids a circular import with `main.py`.
+- `models.py` — `Task` table.
+- `schemas.py` — Pydantic request/response models mirroring README §5.
   Deliberately separate from the ORM so internal fields (`video_path`, row ids)
   never reach the client.
-- `backend/pipeline.py` — the only module that knows stage ordering. Updates
-  `stage`/`progress` in the DB between stages. Algorithm modules stay pure and
-  never touch the database.
-- `backend/main.py` — three endpoints plus `/health`, lifespan startup (creates
-  `uploads/`, `outputs/`, tables), CORS for the Vite dev server on 5173,
-  `/outputs` static mount for overlay videos.
+- `pipeline.py` — the only module that knows stage ordering. Algorithm modules
+  stay pure and never touch the database.
+- `main.py` — three endpoints plus `/health`, lifespan startup, CORS for Vite
+  on 5173, `/outputs` static mount.
 
 ### Upload handling
-- Streamed to disk in 1 MB chunks with a 200 MB cap; partial files are removed
-  on failure so a rejected upload leaves nothing behind
-- Stored under `uploads/{task_id}{ext}` rather than the client-supplied
-  filename, which is untrusted input
+Streamed to disk in 1 MB chunks with a 200 MB cap; partial files removed on
+failure. Stored as `uploads/{task_id}{ext}`, never the client-supplied
+filename, which is untrusted input.
 
-### Milestone verification (Day 5 criterion)
-`POST /api/upload` with `test.mp4` returned a `task_id`; polling
-`GET /api/task/{id}` returned:
+### Milestone verification (Day 5)
+`POST /api/upload` returned a `task_id`; polling returned
+`failed / perceiving / 5` with `NotImplementedError:
+analyzer.extract_landmarks`.
 
-```json
-{ "status": "failed", "progress": 5, "stage": "perceiving",
-  "error_message": "NotImplementedError: analyzer.extract_landmarks" }
-```
+**`failed` was the expected pass.** All four stages were still stubs. What it
+proved: the file was saved, the task row written, the background task fired,
+progress advanced, and the exception was captured rather than leaving the task
+stuck in `processing` forever.
 
-The `failed` status is the expected result at this point — all four pipeline
-stages were still stubs. What it confirms is that the file was saved to
-`uploads/`, the task row was written, the background task fired, progress
-reached 5, and the exception was captured rather than leaving the task stuck in
-`processing` forever.
-
-### Bugs hit and fixed
-- `RuntimeError: Form data requires "python-multipart"` — the package is not a
-  transitive dependency of fastapi and must be installed explicitly; symptom is
-  that the server starts fine and only the upload endpoint returns 500
-- `TypeError: 'task_id' is an invalid keyword argument for Task` — the Task
-  primary key column is `id`, not `task_id`. The API field name `task_id` is
-  produced by `to_status_dict()` / `to_result_dict()`, so the DB keeps the
-  conventional `id` while the wire format stays as designed
+### Bugs
+- `RuntimeError: Form data requires "python-multipart"` — not a transitive
+  dependency of fastapi. Symptom: server starts fine, only upload 500s.
+- `TypeError: 'task_id' is an invalid keyword argument for Task` — the PK
+  column is `id`; `task_id` is the wire-format name from `to_status_dict()`.
+  **This exact confusion reappeared on Day 8.**
 
 ### Gotchas
-- **venv is not relocatable.** The project folder had been renamed at some
-  point; every `.exe` launcher in `venv/Scripts/` hardcodes an absolute path to
-  `python.exe` and broke with `Unable to create process`. Workaround is
-  `python.exe -m pip` (bypasses the launcher); the clean fix is rebuilding the
-  venv, which is what was done.
-- **PowerShell activation** needs the `.\` prefix and the `.ps1` extension:
-  `.\venv\Scripts\Activate.ps1`. If script execution is blocked:
+- **venv is not relocatable.** Every `.exe` launcher in `venv/Scripts/`
+  hardcodes an absolute path to `python.exe`. Renaming the project folder
+  breaks it with `Unable to create process`. Clean fix: rebuild the venv.
+- PowerShell activation needs `.\venv\Scripts\Activate.ps1`. If blocked:
   `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`.
 - **Do not hand-write `requirements.txt`.** The pinned versions in README §8
-  were guesses. Let pip resolve the dependency tree (mediapipe constrains numpy
-  tightly), then write the real state back with `pip freeze`.
+  were guesses. Let pip resolve (mediapipe constrains numpy tightly), then
+  `pip freeze`.
 - Launch from inside `backend/` with flat imports:
-  `uvicorn main:app --reload --port 8000`. No `__init__.py` needed.
-- A 500 response body only says "Internal Server Error"; the real traceback is
-  printed in the uvicorn console, not returned to the client.
-- `/api/result` returns 409 while the task is unfinished, 404 only when the task
-  does not exist; the frontend needs this distinction to decide between "keep
-  polling" and "show error".
+  `uvicorn main:app --reload --port 8000`. No `__init__.py`.
+- A 500 body only says "Internal Server Error"; the traceback is in the uvicorn
+  console.
+- `/api/result` returns 409 while unfinished, 404 only when the task does not
+  exist. The frontend needs this to decide "keep polling" vs "show error".
 - fastapi 0.104.0 pins an older starlette that breaks with httpx >= 0.28;
-  pinned httpx==0.27.2 for Phase 5 integration tests.
+  pinned httpx==0.27.2.
 
 ---
 
 ## Day 6 — Perception Module
 **Status:** Code complete, not validated on real footage
 
-### What was done
-- Implemented `backend/analyzer.py`: MediaPipe extraction, gap interpolation,
-  swing segmentation, and joint angle computation
-- Wired the perceiving stage into `pipeline.py` (no longer raises
-  `NotImplementedError`)
-- Wrote `backend/diagnose.py`, a read-only inspection pass for landmark quality
-  and segmentation decisions
+Implemented `analyzer.py` (MediaPipe extraction, gap interpolation,
+segmentation, angle computation) and `diagnose.py` (read-only inspection).
 
 ### Design decisions
 - **Aspect-corrected coordinates.** MediaPipe normalises x and y independently
-  to [0,1], which distorts angles on non-square video. Stored coordinates are
-  `x_normalised * (width / height)` with y unchanged, which keeps the data
-  resolution-independent so Kalman noise parameters do not need retuning per
-  video. Multiply by `height` to recover pixel coordinates for overlay
-  rendering. *(The original note also claimed this makes three-point angle
-  computation geometrically correct. **Retracted on Day 7** — see H3.)*
+  to [0,1], distorting non-square video. Stored coordinates are
+  `x_normalised * (width/height)`, y unchanged — resolution-independent, so
+  Kalman noise parameters need no per-video retuning. *(The original note also
+  claimed this made three-point angle computation geometrically correct.
+  **Retracted Day 7** — it corrects pixel scaling, not depth collapse.)*
 - **VIDEO running mode, not IMAGE.** `detect_for_video(image, timestamp_ms)`
-  carries tracking state between frames and is visibly steadier on fast motion
-  than treating each frame independently. This directly affects the input
-  quality the Kalman filter receives.
-- **Short gaps interpolated, long gaps left alone.** MediaPipe occasionally
-  drops frames during fast motion, and holes break the velocity signal used for
-  segmentation. Short gaps are linearly interpolated and flagged
-  (`interpolated: true`, `visibility: 0.0`) so Layer 1 can distinguish them from
-  real observations. Longer gaps are genuine tracking losses and are not
-  invented.
-- **Adaptive segmentation threshold.** `mean + 1.5 * std` of the wrist speed
-  signal rather than an absolute value, so the same code works across shooting
-  distances and resolutions. Replaced the hand-written peak loop from README
-  §3.2 with `scipy.signal.find_peaks`.
+  carries tracking state between frames and is visibly steadier on fast motion.
+- **Short gaps interpolated, long gaps left alone.** Short gaps are linearly
+  interpolated and flagged (`interpolated: true`, `visibility: 0.0`) so Layer 1
+  can distinguish them from real observations. Longer gaps are genuine tracking
+  losses and are not invented.
+- **Adaptive segmentation threshold** (`mean + 1.5*std` of wrist speed) rather
+  than an absolute value. Replaced README §3.2's hand-written peak loop with
+  `scipy.signal.find_peaks`.
 
-### Verification
-Pure-logic functions tested against synthetic data: three injected velocity
-peaks segmented correctly, short gaps bridged, long gaps left undetected, angle
-computation exact at 90° and 180°, degenerate input returns NaN, all-undetected
-input returns an empty list.
+### The lesson this day produced
+Angle series reported `max = 180.0` exactly and `right_elbow min = 4.0°` —
+anatomically impossible. Working hypothesis at the time:
 
-Run on a placeholder video (721 frames, 29.63 fps, 1080x1920 portrait): 100%
-detection rate, 3 segments produced.
+> MediaPipe never returns "not detected" when a person is partially out of
+> frame or occluded — it returns low-confidence guessed coordinates instead,
+> so **a 100% detection rate does not mean 100% usable frames.**
 
-### OPEN ISSUE — angle outliers *(closed Day 7)*
-All three angle series reported `max = 180.0` exactly, and `right_elbow`
-reported `min = 4.0°`. An elbow angle of 4° is anatomically impossible (maximum
-human flexion is roughly 30–40°), and an exact 180.0 means the two bone vectors
-were antiparallel — the landmarks were collinear or degenerate.
+That hypothesis was right and recurs throughout this log. The stated decision
+rule — "if visibility stays above 0.9 while outliers persist, there must be a
+bug in landmark selection" — was **wrong**, and Day 7 explains why.
 
-Working hypothesis at the time: MediaPipe never returns "not detected" when a
-person is partially out of frame or occluded — it returns low-confidence guessed
-coordinates instead, so a 100% detection rate does not mean 100% usable frames.
-The stated decision rule was that if visibility stayed above 0.9 while the
-outliers persisted, there must be a real bug in landmark selection or angle
-computation. **That rule turned out to be wrong** — see Day 7, H4.
-
-### Note on the test video
-The video used was **not tennis footage** — it was an arbitrary human-motion
-clip. The "3 swings detected", the truncated third segment, and the 16-second
-gap between segments are therefore all meaningless: peak detection finds local
-maxima in wrist speed regardless of what the motion is. No segmentation
-parameter should be tuned until real footage exists.
-
-The angle outlier issue is *not* affected by this — it is a property of the
-coordinate/angle code, not of the video content.
+The test video was **not tennis footage**, so its "3 swings detected" and
+segment spacing were meaningless. The angle problem was unaffected: it is a
+property of the coordinate code, not the video content.
 
 ---
 
-## Day 7 — Angle Outlier Resolved, 3D Angles, Footage Qualification
-**Status:** Complete — the Day 6 OPEN ISSUE is closed. Phase 2 is not.
+## Day 7 — Angle Outliers Resolved, 3D Angles, Footage Qualification
+**Status:** Complete — Day 6's open issue closed. Phase 2 is not.
 
-### Summary
+`analyzer.py` and `diagnose.py` were missing from the working tree at session
+start. Rather than debug code not on disk, the diagnostic was rebuilt as a
+standalone script importing no project module — which is what makes its verdict
+trustworthy when the project code is under suspicion.
 
-The Day 6 angle outliers were not a single bug. Diagnosis across three clips
-showed two independent causes, and eliminated the one the Day 6 notes treated
-as most likely.
-
-`analyzer.py` and `diagnose.py` were missing from the working tree at the start
-of this session (`analyzer.py` was later recovered from git). Rather than debug
-code that was not on disk, the diagnostic was rebuilt as a standalone script
-that depends only on mediapipe / opencv / numpy and imports no project module.
-Its verdict is therefore independent of the code under suspicion.
-
-### Files created
-
-- `backend/diagnose.py` — standalone angle diagnostic. Tests four hypotheses in
-  five reported sections.
-- `backend/angles.py` — angle computation from 3D world landmarks, with
-  visibility gating, explicit degenerate handling, a per-frame status enum, and
-  a quality report.
-- `backend/check_gate.py` — runs the Phase 3 admission gate against a real clip.
-  Answers "is this footage good enough for DTW", which `diagnose.py` does not.
-
-### Hypotheses tested
+### Hypotheses
 
 | | Hypothesis | Verdict |
 |---|---|---|
@@ -215,25 +151,22 @@ Its verdict is therefore independent of the code under suspicion.
 | H3 | 2D projection collapse | **Confirmed**, all clips |
 | H4 | Real bug in landmark selection or dot product | **Eliminated** |
 
-H4 was the hypothesis Day 6 expected to be decisive. It is wrong, and the reason
-it is wrong is the substantive finding of this session.
+H4 was what Day 6 expected to be decisive. It is wrong, and why is the finding.
 
-### H3: the 2D angle is not an anatomical angle
+### H3: a 2D angle is not an anatomical angle
 
 MediaPipe's normalised `(x, y)` is a camera projection. When a limb rotates
 through the camera axis its projected length collapses and the
-shoulder-elbow-wrist triple appears collinear, or folds back on itself, while
-the real arm is bent. This produces both Day 6 symptoms — a maximum pinned at
-180 and an anatomically impossible minimum — on frames where every landmark is
-high confidence.
+shoulder-elbow-wrist triple appears collinear while the real arm is bent. This
+produces both Day 6 symptoms on frames where **every landmark is high
+confidence**.
 
-Decisive frame (web clip, frame 77): all three landmark visibilities are
-1.000 / 0.997 / 0.993, and the 2D and 3D elbow angles differ by **114.1°**.
-Confidence and correctness are independent. No visibility filter can fix this.
+Decisive frame (web clip, frame 77): visibilities 1.000 / 0.997 / 0.993, and
+the 2D and 3D elbow angles differ by **114.1°**. Confidence and correctness are
+independent. No visibility filter can fix this.
 
-The clean discriminator is limb length. A rigid bone cannot change length, so
-the coefficient of variation of a bone's measured length is pure measurement
-artefact:
+The clean discriminator is limb length — a rigid bone cannot change length, so
+its measured coefficient of variation is pure artefact:
 
 | clip | forearm CV_2D | CV_3D | 2D min/median |
 |---|---|---|---|
@@ -241,223 +174,122 @@ artefact:
 | landscape self-shot | 0.364 | 0.208 | **0.111** |
 | web slow-motion | 0.442 | 0.192 | **0.172** |
 
-The forearm's 2D projection shrinks to as little as 3% of its own median
-length. Thigh and shank stay near CV 0.03–0.11 in both 2D and 3D — legs do not
-sweep through the camera axis during a forehand, arms do.
+The forearm's 2D projection shrinks to 3% of its own median. Legs stay near
+0.03–0.11 in both — they do not sweep through the camera axis during a
+forehand; arms do.
 
 **Decision: joint angles are computed from `pose_world_landmarks` (metric 3D,
-hip-centred origin), not from the normalised 2D projection.**
+hip-centred), not from the normalised 2D projection.**
 
-Two consequences that are not obvious:
-
-- The aspect-correction convention (`x * width / height`) is still required for
-  overlay rendering and for the wrist-speed signal, but the Day 6 claim that it
-  makes "three-point angle computation geometrically correct" is **false**. It
-  corrects non-square pixel scaling; it does nothing about depth collapse.
-- 3D is not free. On limbs that do not collapse, 3D is *noisier* than 2D
-  (upper_arm 0.109 → 0.127; thigh 0.031 → 0.060), because MediaPipe's z estimate
-  is its weakest axis. This is a good trade — z noise is a wobble, forearm
-  collapse is a catastrophe — but it has a Phase 3 implication recorded below.
+**3D is not free.** On limbs that do not collapse it is *noisier* (upper_arm
+0.109 → 0.127; thigh 0.031 → 0.060), because z is MediaPipe's weakest axis.
+Good trade — z noise is a wobble, forearm collapse is a catastrophe — but it
+has a Phase 3 consequence: **R on z must be higher than on x and y.**
 
 ### H4 eliminated
+420 frames x 3 joints in 3D: `saturated = 0`, `out_of_range = 0`,
+`degenerate = 0`. Elbow 3D minimum 59.8° against a 2D minimum of 3.10°.
 
-Across 420 frames × 3 joints on the landscape clip, computed in 3D:
-`saturated = 0`, `out_of_range = 0`, `degenerate = 0`. Elbow 3D minimum is
-59.8° (anatomically plausible) against a 2D minimum of 3.10° on the portrait
-clip. Nothing lands on exactly 180.0.
+One Day 6 outlier had a mundane cause: `ANGLE_DEFINITIONS` defined `trunk` as
+`(right_shoulder, right_hip, right_knee)`, near-collinear standing upright. The
+definition working as written, not an error — but almost certainly not what
+README §3.3 means. *(Design gap 4, closed Day 10.)*
 
-The exact-180.0 values reported on Day 6 came from the lost `analyzer.py` and
-disappeared with it. Not worth reconstructing.
+### Footage qualification — none usable
 
-One Day 6 outlier does have a separate, mundane explanation. `ANGLE_DEFINITIONS`
-defines `trunk` as `(right_shoulder, right_hip, right_knee)`. Standing upright,
-those three points are near-collinear by construction, so that series
-approaching 180° is the definition working as written, not an error. Whether
-that definition measures what README §3.3 asks for is a separate question, still
-open.
-
-### Footage qualification
-
-Three clips were run. None is usable as the subject of analysis.
-
-| | portrait self-shot | landscape self-shot | web slow-motion |
+| | portrait | landscape | web slow-mo |
 |---|---|---|---|
-| resolution | 1080×1920 | 1920×1080 | 576×652 |
-| fps | 29.41 | 29.00 | 29.43 |
+| resolution | 1080x1920 | 1920x1080 | 576x652 |
 | detection rate | 100% | 100% | 100% |
-| wrist visibility p05 | 0.295 | 0.269 | 0.357 |
-| wrist visibility **p25** | 0.621 | **0.577** | **0.952** |
+| wrist visibility p25 | 0.621 | **0.577** | **0.952** |
 | wrist out-of-frame | 5.0% | 0% | 0% |
 
 **Landscape fixed framing, not confidence.** Out-of-frame went to zero and
-wrist visibility did not improve — it fell slightly. The working hypothesis that
-low wrist confidence was caused by the joint leaving the frame is disproved.
-The remaining explanation is motion blur: the wrist is the fastest-moving point
-on the body, and at ~29 fps with a phone's default shutter it smears at contact.
+visibility fell slightly, disproving the hypothesis that low wrist confidence
+came from the joint leaving the frame. Remaining explanation: motion blur — the
+wrist is the fastest point on the body and smears at contact. The
+short-shutter web clip supports it (p25 jumps to 0.952). **Sharpness, not
+frame rate, is the causal variable.**
 
-The web slow-motion clip supports this. Same nominal frame rate, but each frame
-was captured with a short shutter, and wrist p25 jumps from 0.577 to 0.952.
-Sharpness, not frame rate, is the causal variable; frame rate is only the
-practical lever for shortening the shutter. Shooting in brighter light is a
-second lever.
+*(Day 8 correction: this holds outdoors but **does not generalise** — indoors
+the dominant cause is self-occlusion.)*
 
-*(Day 8 note: this motion-blur conclusion holds for outdoor tennis footage but
-**does not generalise** — indoors the dominant cause is self-occlusion. See
-Day 8.)*
-
-That clip reports 29.43 fps, so it is a *time-stretched* export rather than a
-true high-rate capture. Its geometry is trustworthy (angles are
-time-independent) but every time-derived quantity in it — wrist speed, peak
-spacing, segment windows — is scaled by an unknown factor and must not be used
-to tune segmentation.
+The web clip reports 29.43 fps, so it is a **time-stretched export**. Its
+geometry is trustworthy (angles are time-independent) but every time-derived
+quantity is scaled by an unknown factor.
 
 ### Phase 3 admission gate
-
-`check_gate.py` on the landscape clip:
 
 ```
 joint       usable    sat    oor  lowvis     min  median     max
 elbow        0.795  0.000  0.000   0.205    59.8   121.3   176.8
 knee         1.000  0.000  0.000   0.000   136.3   152.7   170.1
 shoulder     1.000  0.000  0.000   0.000    21.5    41.4   100.9
-
 FAIL - elbow: usable_rate 0.80 too low
 ```
 
-The failure localises to a single landmark. The knee chain (hip-knee-ankle) and
-the shoulder chain (elbow-shoulder-hip) contain no wrist and are 100% clean; the
-elbow chain contains the wrist and loses 86 frames.
+The failure localises to one landmark: the knee and shoulder chains contain no
+wrist and are 100% clean.
 
-The headline 0.795 against a 0.85 threshold understates the problem. The
-important number is:
+**The headline rate understates the problem.** The real number is
+`longest contiguous gated run: elbow 23 frames (0.79 s)`. Motion blur peaks
+when the wrist is fastest, which is contact — so the 86 gated frames are not
+scattered, they cluster on contact. DTW would align a swing with no contact in
+it, and contact is where README §3.3's primary constraint and the largest MPC
+state weight both live. **The one joint that fails is the one the analysis is
+about.**
 
-```
-longest contiguous gated run:  elbow  23 frames (0.79s) starting at frame 73
-```
-
-Motion blur peaks when the wrist is fastest, which is contact. The 86 gated
-frames are therefore not scattered — they cluster on the contact phase. A
-23-frame hole almost certainly swallows a whole contact. DTW would align a
-swing with no contact in it, and contact is where README §3.3's primary
-constraint (elbow 130–150°) and the largest MPC state weight (Q = 2.0, elbow)
-both live. The one joint that fails is the one the analysis is about.
-
-Lowering the threshold to admit this clip would be the wrong fix, and lowering
-`--visibility-floor` would be worse: it does not recover information, it lets
-guessed coordinates into the series. That is the Day 6 failure mode again.
+Lowering the threshold would be the wrong fix; lowering `--visibility-floor`
+would be worse — it does not recover information, it admits guessed
+coordinates.
 
 ### Repository hygiene
+`.gitignore` extended with video and DB-sidecar patterns. The WAL sidecars had
+already been committed, so `git rm --cached` was needed — **`.gitignore` alone
+does not untrack.** Never delete `*.db-shm` / `*.db-wal` by hand; it corrupts
+the database.
 
-- Deleted: root `swingscore.db` (mistakenly believed to be a stale duplicate —
-  it was in fact the live database, see below), `IMG_6028.mov` and
-  `outputs/output.mp4`, `backend/test_db.py` (undocumented, superseded).
-- Moved `pose_landmarker.task` from the project root into `backend/`.
-- `.gitignore` extended with `*.mov` / `*.mp4` / `*.avi`, `*.db-shm` /
-  `*.db-wal`, and `outputs/`. The WAL sidecars had already been committed, so
-  `git rm --cached` was needed — `.gitignore` alone does not untrack. The
-  sidecars must never be deleted by hand; doing so corrupts the database.
-
-Gotcha worth remembering: the first attempt ran these commands from inside
-`backend/`, which created a second `.gitignore` there instead of appending to
-the root one, left the video untracked, and failed the `outputs/` untrack.
-Repository-level commands belong at the repository root.
-
-### KNOWN REGRESSION *(fixed Day 8)*
-
-Moving `pose_landmarker.task` left `config.py` pointing at `BASE_DIR`, which
-would raise `FileNotFoundError` on the next `extract_landmarks()` call.
-`diagnose.py` and `check_gate.py` were unaffected — they take the model path as
-a CLI argument.
-
-Related: `DATABASE_URL` also resolves to `BASE_DIR`, so the root `swingscore.db`
-deleted above was the live database, and the surviving `backend/swingscore.db*`
-files are orphans that config never reads. Tables are recreated at lifespan
-startup, so no action beyond deleting the orphans.
-
-### Phase 3 implications
-
-- **Kalman filtering moves to 3D.** README §3.1 specifies 12 filters (6 joints
-  × x, y). With world landmarks it is 18 (6 × x, y, z). The three axes must not
-  share noise parameters: measurement noise R on z should be higher than on x
-  and y, because MediaPipe's depth estimate is measurably noisier (see the
-  CV_2D vs CV_3D comparison above).
-- The wrist-speed signal used by segmentation is still computed in the
-  collapsed 2D projection, which understates true speed exactly when the wrist
-  moves toward the camera. Whether this matters for peak detection is untested.
-
-### Milestone status
-
-Phase 2 (Day 10) is **not met**. Per-frame joint data is produced and the angle
-half is now correct and verified. Segmentation runs but is unvalidated on
-tennis footage, and no clip has passed the admission gate.
+**Gotcha:** the first attempt ran these from inside `backend/`, creating a
+second `.gitignore` there. **Repository-level commands belong at the repository
+root.** *(This bit again on Day 12.)*
 
 ---
 
 ## Day 8 — Clip Qualification, Occlusion Root Cause, First Passing Footage
-**Status:** Complete — Phase 2 milestone met on a proxy clip. Blockers 1 and 2
-remain open.
+**Status:** Complete — Phase 2 milestone met on a proxy clip
 
-### Summary
-
-Three things happened, in this order, and the order matters.
-
-First, the parameter system was rebuilt so that no constant silently changes
-meaning when the frame rate does. Second, three clips were disqualified by a
-check that did not exist yesterday, which is why the fourth clip's numbers can
-be trusted. Third, the Day 7 explanation for low wrist confidence turned out to
-be wrong on indoor footage, and the correct explanation changes what the
-admission gate should be asking.
-
-The Day 7 `POSE_MODEL_PATH` regression is fixed and the orphaned
-`backend/swingscore.db*` files are deleted.
-
-### Files created
-
-- `backend/check_clip.py` — container and pixel qualification. Runs before any
-  pose model is loaded. Duplicate-frame detection, fps, orientation, duration.
-- `backend/overlay_debug.py` — debug overlay video. Joints coloured by
-  visibility, plus a whole-clip visibility strip with a playhead.
-- `backend/bone_cv.py` — bone-length coefficient of variation, 2D and 3D.
-
-### Files rewritten
-
-`backend/config.py`, `backend/analyzer.py`, `backend/check_gate.py`
-
----
+Three things happened, and the order matters: the parameter system was rebuilt
+so no constant silently changes meaning with frame rate; three clips were
+disqualified by a check that did not exist the day before, which is why the
+fourth clip's numbers can be trusted; and Day 7's explanation for low wrist
+confidence turned out to be wrong indoors.
 
 ### The seconds convention
 
-Every duration constant is now declared in SECONDS and converted to frames at
-runtime via `frames_from_seconds(seconds, fps)`. Footage moved from ~29 fps to
-~58–60 fps this session, which would have quietly halved the meaning of every
-frame-count parameter.
+Every duration constant is declared in SECONDS and converted at runtime via
+`frames_from_seconds(seconds, fps)`. Footage moved from ~29 fps to ~58–60 fps
+this session, which would have quietly halved every frame-count parameter.
 
-The concrete bug this prevented: `interpolate_missing` had a hardcoded 5-frame
-gap budget, chosen at 29 fps where it spans 0.17 s. At 60 fps the same 5 frames
-span 0.083 s — NARROWER than the admission gate's 0.10 s allowance. The gate
+**The concrete bug this prevented:** `interpolate_missing` had a hardcoded
+5-frame gap budget, chosen at 29 fps where it spans 0.17 s. At 60 fps the same
+5 frames span 0.083 s — narrower than the gate's 0.10 s allowance. The gate
 would have declared a gap repairable that interpolation could not bridge.
 
-`odd_frames_from_seconds` was added for smoothing windows. An even-length
-moving average shifts the velocity signal by half a frame, which biases every
-detected peak in the same direction — a systematic error, and therefore harder
-to notice than a random one.
+`odd_frames_from_seconds` was added for smoothing windows: an even-length
+moving average shifts the signal by half a frame, biasing every detected peak
+in the same direction — a systematic error, and therefore harder to notice than
+a random one.
 
-The MPC horizon is deliberately left in steps, not seconds, with the reasoning
-recorded in config: in v1 the output is a post-hoc recommendation, so horizon
-length affects how much deviation is absorbed into the first step rather than
-any physical timing. If session-level MPC is built, one step becomes one
-training session and the constant keeps its meaning.
+### Kalman noise in physical units
 
-### Kalman noise moved to physical units
-
-The README values (Q=1e-3, R=1e-1) were never checked against data. Read as a
+README's values (Q=1e-3, R=1e-1) were never checked against data. Read as a
 variance in metres, R=1e-1 implies a measurement standard deviation of 0.32 m —
-32 cm of jitter on a joint. That is not a description of MediaPipe; it is a
-placeholder that survived because nothing had exercised it.
+32 cm of jitter on a joint. Not a description of MediaPipe; a placeholder that
+survived because nothing had exercised it.
 
-Replaced with `KALMAN_MEASUREMENT_STD_M` (per axis, in metres) and
-`KALMAN_ACCEL_STD_M_S2`. Declaring an acceleration standard deviation makes Q
-frame-rate independent, since Q is built from dt at runtime:
+Replaced with `KALMAN_MEASUREMENT_STD_M` (per axis, metres) and
+`KALMAN_ACCEL_STD_M_S2`. Declaring an acceleration std makes Q frame-rate
+independent, since Q is built from dt at runtime:
 
 ```
 G = [[dt**2 / 2], [dt]]
@@ -467,37 +299,32 @@ R = [[KALMAN_MEASUREMENT_STD_M[axis]**2]]
 
 A raw Q number is not fps-independent: at 60 fps the true per-frame
 displacement halves, so an unchanged Q assumes relatively more process noise
-and smooths less.
+and smooths less. **This same treatment was never applied to the MPC — see
+design gap 10, closed Day 12.**
 
-z is set to twice xy, so R_z is 4x R_xy, per the Day 7 bone-length CV
-derivation. **A second, independent confirmation arrived today** — see the
-camera-angle section.
+z is set to twice xy (so R_z is 4x R_xy) per the Day 7 bone-CV derivation, with
+a second independent confirmation below.
 
 ### Other config changes
-
 - `MIN_LANDMARK_VISIBILITY` split into `VISIBILITY_GATE` (0.5, decides whether
-  an angle is computed) and `VISIBILITY_REPORT_FLAG` (0.7, Layer 1 cosmetic
-  marker). These were conflated; loosening the report flag would have loosened
-  the gate.
-- `MPC_Q_WEIGHTS` from a positional list to a dict keyed by joint name, plus an
-  explicit `MPC_STATE_JOINTS` tuple. The old `[2.0, 1.5, 1.0]` had its meaning
-  only in a comment, so a reordering in `angles.py` would have swapped the
-  weights with no error.
-- Directory creation moved from import time into `ensure_directories()`, called
-  from the `main.py` lifespan hook. config is now a pure constants module that
-  standalone scripts can import without side effects or an opencv dependency.
-- `ANALYSIS_LONG_EDGE_PX = 1920`. Every frame is downscaled before it reaches
-  MediaPipe. Long edge rather than a fixed 1920x1080, because a hardcoded WxH
-  would distort non-16:9 input and distortion propagates into angles.
-
----
+  an angle is computed) and `VISIBILITY_REPORT_FLAG` (0.7, cosmetic). These
+  were conflated; loosening the report flag would have loosened the gate.
+- `MPC_Q_WEIGHTS` from a positional list to a **dict keyed by joint name**,
+  plus an explicit `MPC_STATE_JOINTS`. The old `[2.0, 1.5, 1.0]` had its
+  meaning only in a comment, so a reordering in `angles.py` would have swapped
+  the weights with no error.
+- Directory creation moved into `ensure_directories()`, called from the
+  lifespan hook. config is now a pure constants module standalone scripts can
+  import without side effects.
+- `ANALYSIS_LONG_EDGE_PX = 1920`. Long edge rather than a fixed WxH, because
+  hardcoded dimensions distort non-16:9 input and distortion propagates into
+  angles.
 
 ### Clip qualification: duplicate frames
 
-New check. A clip that has been time-stretched, speed-ramped, or frame-rate
-converted reports a plausible container fps while carrying far fewer unique
-moments. The container metadata is fully self-consistent in these cases, so
-`ffprobe` alone cannot catch it.
+A clip that has been time-stretched or frame-rate converted reports a plausible
+container fps while carrying far fewer unique moments, and the metadata is
+self-consistent, so `ffprobe` alone cannot catch it.
 
 | clip | container fps | duplicate ratio | effective fps | verdict |
 |---|---|---|---|---|
@@ -506,93 +333,60 @@ moments. The container metadata is fully self-consistent in these cases, so
 | IMG_7701.mov | 59.28 | 0.000 | 59.3 | PASS |
 | IMG_7704.mov | 57.50 | 0.000 | 57.5 | PASS |
 
-`IMG_7684.mov` is the Day 7 "web slow-motion" clip under a different filename —
-576x652 at 29.43 fps matches exactly. Worth knowing, because it means no new
-footage was acquired between Day 7 and today's shoot.
+Consequences of admitting one: the wrist-speed signal alternates between spikes
+and zeros so peak detection is meaningless; the Kalman velocity state is
+dragged toward zero on every duplicated frame; and any frame-derived parameter
+tuned on it is wrong. Run lengths varied (1, 2, 3), so the sampling is not
+merely halved but **uneven**.
 
-Consequences of admitting such a clip: the wrist-speed signal alternates
-between spikes and zeros so peak detection is meaningless; the Kalman velocity
-state is dragged toward zero on every duplicated frame; and any frame-derived
-segmentation parameter tuned on it is wrong. The duplication run lengths on
-youtubetestvideo1 varied (1, 2, 3), so the time sampling is not merely halved
-but UNEVEN.
+**Limitation:** this ratio cannot distinguish a genuine high-speed capture
+exported with time stretching from a normal clip slowed by duplication. A clip
+that fails still deserves a human look as a REFERENCE source, since angles are
+time-independent. It is disqualifying for anything time-derived either way.
 
-**Limitation recorded in config:** this ratio cannot distinguish a genuine
-high-speed capture exported with time stretching from a normal clip slowed by
-frame duplication. The former keeps its short shutter and stays sharp. A clip
-that fails here still deserves a human look before being discarded as a
-REFERENCE source, since angles are time-independent. It is disqualifying either
-way for anything time-derived.
-
-`youtubetestvideo1.mp4` was also inspected frame by frame: it is an
-instructional clip in which the coach talks and shadow-swings for ~70 frames
-while holding a ball, then plays one drop-feed forehand. One real stroke, ~14
-unique frames. Not viable as a reference source.
+`youtubetestvideo1.mp4` inspected frame by frame: a coach talking and
+shadow-swinging for ~70 frames, then one drop-feed forehand. ~14 unique frames.
+Not viable as a reference.
 
 ### Debugging detour worth not repeating
 
-`cv2.VideoCapture.isOpened()` returns False for every failure mode and reports
-nothing about which one. A missing file and an undecodable codec are
-indistinguishable. Time was lost pursuing an HEVC hypothesis when the actual
-cause was that the file did not exist yet — an 87 MB import was still in
-progress, and iPhone transfers write a temporary name and rename on completion,
-so the target genuinely does not exist mid-copy.
+`cv2.VideoCapture.isOpened()` returns False for every failure mode. A missing
+file and an undecodable codec are indistinguishable. Time was lost pursuing an
+HEVC hypothesis when the file **did not exist yet** — an 87 MB import was still
+in progress, and iPhone transfers write a temporary name and rename on
+completion.
 
-`open_video()` now separates: file missing (with the absolute path printed),
-file empty, and undecodable-with-an-HEVC-hint. `pipeline.py` should surface
-these as distinct `error_message` values — a user whose upload fails deserves to
-know which of the three it was.
+`open_video()` now separates: file missing (absolute path printed), file empty,
+and undecodable-with-an-HEVC-hint.
 
-Related: Windows Explorer was hiding file extensions, so the filename on screen
-could not be trusted. PowerShell also uses a backtick, not a backslash, for line
-continuation; a pasted multi-line `ffprobe` command failed in a way that looked
-like several unrelated errors.
-
----
+Related: Windows Explorer was hiding file extensions. PowerShell uses a
+backtick, not a backslash, for line continuation.
 
 ### Low wrist confidence indoors is not motion blur
 
-Day 7 concluded that low wrist visibility was caused by motion blur, on the
-grounds that a short-shutter clip scored much better. That conclusion does not
-transfer to indoor footage.
-
 `IMG_7701.mov` (4K, 59.28 fps, indoor): elbow usable 0.874, but 41 consecutive
-gated frames starting at frame 480. Exporting frames from inside the hole showed
-them to be **sharp** — pan edges, face, and fabric texture all crisp, no smear
-anywhere.
+gated frames from frame 480. Exported frames from inside the hole are **sharp**
+— no smear anywhere.
 
 The cause is **self-occlusion**. The wrist passes in front of the torso rather
-than the background, and MediaPipe cannot resolve the boundary. It does not
-report a miss: detection rate stayed at 100% and zero frames needed
-interpolation. It returns inferred coordinates carrying a low visibility score.
-This is the Day 6 lesson in a new form — 100% detection does not mean 100%
-usable frames.
+than the background. MediaPipe does not report a miss — detection stayed at
+100%, zero frames needed interpolation. It returns inferred coordinates with a
+low visibility score. Day 6's lesson in a new form.
 
 **This occlusion is structural, not a shooting defect.** A right-handed forehand
 crosses the body and finishes near the opposite ear, so in any single-camera
 setup the wrist passes behind the torso at some point. Camera placement changes
 WHICH phase is occluded, not whether occlusion happens.
 
-On IMG_7701 the hole began 13 frames (0.22 s) AFTER the speed peak — that is
-the follow-through, not contact. Contact itself was clean, which is the opposite
-of the Day 7 failure where the hole swallowed contact. The current gate cannot
-tell these apart, because it has no notion of phase. Recorded as design gap 1.
-
----
+On IMG_7701 the hole began 13 frames (0.22 s) **after** the speed peak — the
+follow-through, not contact. The opposite of Day 7's failure. **The gate cannot
+tell these apart, because it has no notion of phase.** *(Design gap 1.)*
 
 ### Camera angle experiment
 
-`IMG_7704.mov` was shot from an oblique (~45°) position instead of side-on.
-
-| | IMG_7701 (side-on) | IMG_7704 (oblique) |
-|---|---|---|
-| elbow usable_rate | 0.874 | **1.000** |
-| longest gated run | 41 frames (0.69 s) | **0 frames** |
-| knee / shoulder | 1.000 | 1.000 |
-| saturated / out_of_range | 0.000 | 0.000 |
-
-Occlusion eliminated. But visibility is now saturated at 1.000, so it can no
-longer discriminate between camera setups — hence `bone_cv.py`.
+`IMG_7704.mov` shot from ~45° instead of side-on: elbow usable 1.000, longest
+gated run 0 frames. Occlusion eliminated. But visibility is now saturated at
+1.000 and can no longer discriminate between setups — hence `bone_cv.py`.
 
 | bone | 7701 CV_3D | 7704 CV_3D | change |
 |---|---|---|---|
@@ -601,960 +395,407 @@ longer discriminate between camera setups — hence `bone_cv.py`.
 | thigh (control) | 0.091 | 0.033 | **−64%** |
 | shank (control) | 0.068 | 0.028 | **−59%** |
 
-**The comparison is confounded.** Legs do not sweep through the camera axis
-during a forehand, so their CV reflects only global measurement quality —
-distance, framing, lighting, subject size in frame. The legs improved far more
-than the arms, which means the second shoot's overall setup was substantially
-better and the two variables (angle, setup) were changed together.
+**The comparison is confounded.** Legs do not sweep through the camera axis, so
+their CV reflects only global quality — distance, framing, lighting. The legs
+improved far more than the arms, meaning the second shoot's setup was
+substantially better and two variables changed together.
 
 Normalising by the control removes the global improvement:
 
 | ratio | 7701 | 7704 |
 |---|---|---|
 | forearm / thigh | 1.93 | **3.55** |
-| forearm / shank | 2.59 | **4.18** |
 | upper_arm / thigh | 1.21 | **2.00** |
-| upper_arm / shank | 1.62 | **2.36** |
 
-All four roughly doubled. The oblique angle pushes more of the swing onto z,
+All four roughly doubled: the oblique angle pushes more of the swing onto z,
 where MediaPipe is weakest, and visibility is blind to it.
 
-**Decision: use IMG_7704.** What enters the Kalman filter is the absolute value
-(0.117), not the ratio, and the data is genuinely cleaner. But the conclusion is
-"7704's setup at 45° beat 7701's setup at 90°", NOT "45° beats 90°". Answering
-the camera-angle question properly requires holding distance, height, and
-lighting fixed and changing only the angle.
+**Decision: use IMG_7704** — what enters the Kalman filter is the absolute
+value (0.117), and the data is genuinely cleaner. But the conclusion is
+"7704's setup at 45° beat 7701's setup at 90°", NOT "45° beats 90°".
 
-Two side findings:
-
-- `upper_arm` 2D min/median rose from 0.330 to 0.755 — the upper arm's 2D
-  projection barely collapses at the new angle. That part IS attributable to the
-  angle.
-- `forearm` 2D min/median is still 0.135, so the forearm still points at the
-  camera at some instant and its projection shrinks to 13.5% of its median.
-  **No camera angle escapes forearm collapse**, which re-confirms the Day 7
-  decision to compute angles in 3D.
-
-The doubled arm/leg ratio is a second, independent line of evidence for the 2x
-factor in `KALMAN_MEASUREMENT_STD_M["z"]`, which until now rested only on the
-Day 7 2D-vs-3D comparison.
-
----
+Two side findings: `upper_arm` 2D min/median rose 0.330 → 0.755, attributable
+to the angle; `forearm` 2D min/median is still 0.135, so **no camera angle
+escapes forearm collapse**, re-confirming the Day 7 decision to work in 3D. The
+doubled arm/leg ratio is a second, independent line of evidence for the 2x
+factor in `KALMAN_MEASUREMENT_STD_M["z"]`.
 
 ### Peak anomaly: root cause was dirty data, not parameters
 
-IMG_7701 reported three speed peaks, two of them 1.03 s apart against a
-`SEGMENT_MIN_GAP_SECONDS` of 1.00 — a near miss that looked exactly like a
-parameter that needed raising. Peak speeds were 5.32 / 13.03 / 5.19: one peak
-2.5x the others, from the same person swinging three times.
+IMG_7701 reported peaks 1.03 s apart against a `SEGMENT_MIN_GAP_SECONDS` of
+1.00 — a near miss that looked exactly like a parameter needing raising. Peak
+speeds were 5.32 / 13.03 / 5.19: one peak 2.5x the others, same person, same
+swing repeated.
 
-On IMG_7704, with zero gated frames:
+On IMG_7704 (zero gated frames): 5.66 / 4.45 / 4.34, spacing 4.68 / 3.83 s. The
+anomalous peak and the near-duplicate spacing both vanished.
 
-| | 7701 (dirty) | 7704 (clean) |
-|---|---|---|
-| peak speeds | 5.32 / **13.03** / 5.19 | 5.66 / 4.45 / 4.34 |
-| peak spacing | **1.03 s** / 4.00 s | 4.68 s / 3.83 s |
+**No segmentation parameter was changed.** Raising the gap would have
+suppressed the symptom and left the cause — inferred coordinates entering the
+speed signal — to resurface on the next clip.
 
-The anomalous peak and the near-duplicate spacing both vanished. Peak speeds now
-span 27%, a plausible spread for three repetitions.
+> **General lesson: tuning algorithm parameters before validating data quality
+> means tuning against noise.**
 
-**No segmentation parameter was changed.** Raising `SEGMENT_MIN_GAP_SECONDS`
-would have suppressed the symptom and left the cause — inferred coordinates
-entering the speed signal — to resurface differently on the next clip.
+`describe_peaks()` was added because segment bounds alone cannot reveal a
+double-count: a fixed ±1 s window makes two nearby peaks overlap into what
+looks like one long stretch.
 
-General lesson: tuning algorithm parameters before validating data quality means
-tuning against noise.
-
-`describe_peaks()` was added to `analyzer.py` for exactly this reason. Segment
-bounds alone cannot reveal a double-count, because a fixed ±1 s window makes two
-nearby peaks overlap into what looks like one long stretch; peak positions,
-spacing and speed have to be reported directly.
-
----
-
-### Architecture change: the gate now runs the production path
+### The gate now runs the production path
 
 `check_gate.py` previously called `diagnose.collect`, which reads frames at
-native resolution. The analysis pass downscales to 1920 long edge first, and
-landmark stability is resolution-dependent — so the gate was qualifying a
-pipeline that is not the one being run.
+native resolution, while the analysis pass downscales first — so the gate was
+qualifying a pipeline that is not the one being run. It now goes through
+`analyzer.extract_landmarks` plus `interpolate_missing`, which also means it
+measures the holes that survive interpolation rather than the raw ones.
 
-It now goes through `analyzer.extract_landmarks` plus `interpolate_missing`,
-which also means it measures the holes that actually survive interpolation
-rather than the raw ones.
+`diagnose.py` keeps its independence deliberately; `check_gate.py` has the
+opposite job.
 
-`diagnose.py` keeps its independence: it deliberately imports no project module,
-which is what makes its verdict trustworthy when the project code is under
-suspicion. `check_gate.py` has the opposite job.
-
-**Gate criteria.** Longest contiguous gated run is now a pass/fail criterion
-rather than a printed statistic, at `GATE_MAX_CONTIGUOUS_GAP_SECONDS = 0.10`
-(3 frames at 29 fps, 6 at 60 fps). On Day 7 the elbow scored 0.795 usable — read
-as "nearly good enough" — while the 86 gated frames clustered into a single
+**Gate criteria.** Longest contiguous gated run is now pass/fail at
+`GATE_MAX_CONTIGUOUS_GAP_SECONDS = 0.10`. On Day 7 the elbow scored 0.795 —
+read as "nearly good enough" — while the gated frames clustered into a single
 23-frame run through contact. The rate criterion alone cannot see this.
 
-`match_joint()` resolves gate joint names ("elbow") against whatever
-`angles.py` reports ("right_elbow") by suffix, so a genuine mismatch surfaces as
-a missing joint rather than a silent pass.
-
 ### analyzer.py substantive changes
+- **`pose_world_landmarks` collected** — full (33,3) array plus visibilities.
+- **Angle computation deleted from this module.** It existed here AND in
+  `angles.py`; that duplication is what let the 2D version survive after the 3D
+  decision. The adapter must emit landmarks keyed BY NAME — `angles.py`
+  evaluates `name not in points`, so a raw array raises numpy's
+  ambiguous-truth-value error.
+- **Working-resolution resize** applied before `aspect` is computed, using
+  `INTER_AREA`: bilinear 2x downscaling aliases, and the worst aliasing lands
+  on small fast-moving objects — exactly the wrist.
+- **Speed signal moved to world 3D.** Side benefit: world landmarks are
+  hip-centred, so whole-body translation drops out and footwork does not
+  register as a swing.
 
-Beyond the constant renames:
+### Phase 2 milestone — met on a proxy clip
 
-- **`pose_world_landmarks` are now collected.** The full (33, 3) array and (33,)
-  visibility array are stored per frame.
-- **Angle computation deleted from this module.** `ANGLE_DEFINITIONS` and a 2D
-  `compute_angle` existed here AND in `angles.py`. That duplication is what let
-  the 2D version survive after the 3D decision was made. `to_angle_frames()` now
-  adapts and delegates. The adapter must emit landmarks keyed BY NAME —
-  `angles.py` evaluates `name not in points`, so passing the raw array raises
-  numpy's ambiguous-truth-value error.
-- **Working-resolution resize**, applied before `aspect` is computed — the
-  coordinate convention must be built from the dimensions MediaPipe actually
-  saw. `INTER_AREA`, not the default `INTER_LINEAR`: bilinear 2x downscaling
-  aliases, and the worst aliasing lands on small fast-moving objects, which is
-  exactly the wrist.
-- **Speed signal moved to world 3D**, closing the Day 7 open question. Side
-  benefit: world landmarks are hip-centred, so whole-body translation drops out
-  and footwork does not register as a swing. `SEGMENT_SPEED_SOURCE` allows
-  switching back for comparison.
-
----
-
-### Milestone status
-
-**Phase 2 (Day 10) is MET** — on a proxy clip.
-
-`IMG_7704.mov`: 635 frames, 100% detection, 0 gated frames, 0 interpolated, all
-three joint chains `{'ok': 635}`, no saturation, no out-of-range values. Elbow
-74.8–173.4 (median 127.6), knee 136.6–166.5, shoulder 21.0–100.6 — all
-anatomically plausible. Three swings detected, matching three swings actually
-performed.
+`IMG_7704.mov`: 635 frames, 100% detection, 0 gated, 0 interpolated, all joint
+chains `{'ok': 635}`. Elbow 74.8–173.4, knee 136.6–166.5, shoulder 21.0–100.6 —
+all plausible. Three swings detected, three performed.
 
 **Caveat that must not be lost:** IMG_7704 is an INDOOR PROXY — a frying pan
-swung on the spot, not tennis. It validates the pipeline, the parameter system,
-and the camera-placement approach. It does not close blocker 1. A real forehand
-has ground reaction, hip rotation, weight transfer and full extension; the joint
-angle curves have a different shape, so segmentation windows tuned here will
-need re-tuning on court.
+swung on the spot. It validates the pipeline, the parameter system and the
+camera approach. A real forehand has ground reaction, hip rotation, weight
+transfer and full extension, so segmentation windows tuned here need re-tuning
+on court.
 
-### End-to-end verification — Phase 2 fully delivered
+### End-to-end verification — four pre-existing bugs
 
-The Day 4 TODO in `upload_video()` was still a comment. The analysis pipeline
+The Day 4 TODO in `upload_video()` was still a comment: the analysis pipeline
 had never been enqueued, which is why tasks sat at `queued / 0` forever and why
-no signature drift had ever surfaced: the code path had not run since Day 5.
+no signature drift had surfaced — the code path had not run since Day 5.
 
-Four bugs found, all predating today's analyzer rewrite:
-
-1. **`db.query(Task).filter(Task.task_id == task_id)`** in `pipeline.py`. The PK
-   column is `id`; `task_id` is the wire-format name produced by
-   `to_status_dict()`. Day 4 recorded this exact confusion once already. It
-   appeared TWICE, including inside the `except` block — so any failure raised a
-   second exception that swallowed the first and left the task in PROCESSING,
-   which is precisely what that handler exists to prevent.
-2. **`task.set_result()` does not exist.** `models.py` has `to_result_dict()`
-   for reading but no matching setter, and there is no `result_json` column at
-   all: video-level values live in typed columns on `Task`, per-swing values in
-   `Swing` rows. The call had simply never been reached before.
-3. **`interpolate_missing(frames)`** missing the `fps` argument added when the
-   gap budget moved to seconds.
-4. **Two disagreeing progress tables.** `models.STAGE_PROGRESS` put FILTERING at
-   40; `pipeline.py` entered it at 45. The meaning of the progress bar depended
-   on which file you read. `models.STAGE_PROGRESS` is now the single source and
-   `pipeline.py` calls `task.set_stage()` rather than assigning status/stage by
-   hand.
+1. **`Task.task_id` instead of `Task.id`** in `pipeline.py`. Day 4 recorded
+   this exact confusion once already. It appeared TWICE, including inside the
+   `except` block — so any failure raised a second exception that swallowed the
+   first and left the task in PROCESSING, which is precisely what that handler
+   exists to prevent.
+2. **`task.set_result()` does not exist**, and there is no `result_json` column
+   at all: video-level values live in typed columns, per-swing values in
+   `Swing` rows.
+3. **`interpolate_missing(frames)`** missing the `fps` argument.
+4. **Two disagreeing progress tables.** `models.STAGE_PROGRESS` put FILTERING
+   at 40; `pipeline.py` entered it at 45. The progress bar's meaning depended on
+   which file you read. `models.STAGE_PROGRESS` is now the single source.
 
 `main.py` also redeclared `UPLOAD_DIR`, `OUTPUT_DIR`, `ALLOWED_EXTENSIONS` and
 `MAX_UPLOAD_BYTES` locally, so config was only nominally the single source of
-truth — raising the cap in config would not have changed the endpoint that
-enforces it. Now imported from config.
+truth — raising the cap in config would not have changed the endpoint enforcing
+it. **This same shape recurred on Day 12.**
 
 ### CORRECTION to Day 7 — the database location
 
 Day 7 recorded that `DATABASE_URL` resolves to `BASE_DIR`, that the root
-`swingscore.db` was therefore the live database, and that the
-`backend/swingscore.db*` files were orphans config never reads. **All three
-statements are wrong.**
-
-`database.py` does not use `config.DATABASE_URL`. It carries its own connection
-string pointing at `backend/`. The files under `backend/` were the live database
-the whole time; the root file that Day 7 deleted was the stale one, and the
-"orphans" deleted on Day 8 were the real thing.
+`swingscore.db` was the live database, and that `backend/swingscore.db*` were
+orphans. **All three are wrong.** `database.py` does not use
+`config.DATABASE_URL`; it carries its own connection string pointing at
+`backend/`.
 
 The root problem is that two modules hold different beliefs about where the
-database lives, and nothing forced them to agree. Recorded as design gap 5.
+database lives and nothing forces them to agree. *(Design gap 5.)*
 
 ### Schema change
-
-Added `Task.perception_meta` (JSON): source and working resolution, rotation
-metadata, interpolated frame count. A blob rather than a column each, because
+Added `Task.perception_meta` (JSON). A blob rather than a column each, because
 these are diagnostic values read as a group and never filtered on — and because
 rotation in particular is worth having on record when an analysis later turns
 out to have been computed on an upside-down video.
 
-`init_db()` uses `create_all`, which creates tables but does not alter them, so
-the database had to be deleted and rebuilt. Acceptable now; it will not be once
-anything is deployed. **Alembic, or at minimum a hand-written migration step, is
-required before the Railway deploy in Phase 6.**
+`init_db()` uses `create_all`, which creates but does not alter, so the
+database had to be deleted and rebuilt. *(Design gap 6.)*
 
 Also fixed: `set_stage(TaskStage.DONE)` wrote a naive `datetime.now()` into a
-`DateTime(timezone=True)` column. Now UTC-aware. The difference is invisible on
-SQLite, which does not store timezones, but would silently shift `completed_at`
-by the local UTC offset on PostgreSQL.
+`DateTime(timezone=True)` column. Invisible on SQLite, would silently shift
+`completed_at` by the UTC offset on PostgreSQL.
 
 ### Verification
-
-```
-POST /api/upload?perception_only=true  ->  task_id
-GET  /api/task/{id}     -> completed / done / 100
-GET  /api/result/{id}
-```
-
-```
-swing_count      3
-video_meta       fps 57.50, frame_count 635, detection_rate 1.0,
-                 3840x2160 -> 1920x1080, rotation 180, interpolated 0
-swings           [17,170]  peak 75
-                 [286,439] peak 344
-                 [506,634] peak 564
-```
-
-Identical to the command-line `analyzer.py` run, frame for frame. The API path
-and the CLI path agree — the same input produces the same output, which had
-never been checked because the API path had never executed.
-
-Without `perception_only`, the run correctly ends as
-`failed / filtering / [filtering] NotImplementedError:
-kalman_filter.filter_trajectories`. That is also a pass: failing at the one
-unimplemented stage proves every stage before it ran, the same logic as the
-Day 5 milestone.
+API path and CLI path agree frame for frame — which had never been checked
+because the API path had never executed. Without `perception_only` the run
+correctly ends as `failed / filtering / NotImplementedError`, which is also a
+pass: failing at the one unimplemented stage proves every stage before it ran.
 
 `peak_frame` is now persisted per swing. Segments are a fixed window either side
-of a peak, so the peak is the only frame in the window whose position carries
-meaning — it is contact. Storing it means Phase 3 does not re-derive it and the
-report can label the contact frame without recomputing the speed signal.
+of a peak, so the peak is the only frame whose position carries meaning — it is
+contact.
 
 ### New shooting protocol
-
-- **Leave 2 seconds of idle at both ends of the take.** Swing 3 in IMG_7704 was
-  truncated: peak at frame 564, `post` window needs 95 frames, video ends at
-  634 — the follow-through is 0.43 s short. DTW handles unequal lengths, but
-  this is missing data, not a length difference, and it would make the third
-  swing look systematically deviant in the consistency score. Swing 1 came
-  within 17 frames of the same problem at the head.
-- Camera oblique (~45°) rather than side-on, positioned so that occlusion falls
-  on the follow-through rather than contact.
-- Camera at chest-to-shoulder height, angled slightly down.
-- Shoot 1080p60, not 4K60. The analysis downscales to 1080p anyway, and 4K60
-  runs ~6.7 MB/s — a 60-second take would be ~400 MB and exceed
-  `MAX_UPLOAD_BYTES`.
-- fps dropped to 57.5 indoors — the phone trades frame rate for exposure in low
-  light. Outdoors should return to 60. Because all timing constants are in
-  seconds, no parameter needs changing.
-- Qualify with `check_clip.py`, then `check_gate.py`, before shooting a full
-  take.
-
-### Repository hygiene
-
-- Deleted generated artefacts: `hole_*.jpg`, `orient_check.jpg`,
-  `overlay_debug.mp4`, `speed.csv`; `.gitignore` extended with those patterns.
-- Deleted the orphaned `backend/swingscore.db*` files.
-- Kept `IMG_7701.mov` as the side-on baseline for camera comparisons. Without a
-  baseline the numbers from a new setup cannot be interpreted.
+- **Leave 2 seconds of idle at both ends.** IMG_7704's swing 3 was truncated by
+  0.43 s. DTW handles unequal lengths, but this is missing data, not a length
+  difference, and would make that swing look systematically deviant.
+- Camera oblique (~45°), positioned so occlusion falls on follow-through rather
+  than contact; chest-to-shoulder height, angled slightly down.
+- **Shoot 1080p60, not 4K60.** The analysis downscales anyway, and 4K60 runs
+  ~6.7 MB/s — a 60 s take would exceed `MAX_UPLOAD_BYTES`.
+- Qualify with `check_clip.py`, then `check_gate.py`, before a full take.
 
 ---
 
-### Design gaps recorded, not yet fixed
+## Day 9 — Design Gap 2 Closed, First Real Tennis Footage
+**Status:** Complete — Phase 2 met on real footage. Blocker 1 resolved.
 
-1. **The gate has no notion of phase.** Occlusion during follow-through and
-   occlusion during contact are treated identically, but contact carries the
-   primary biomechanical constraint (elbow 130–150°) and the largest MPC state
-   weight. A phase-aware gate would use the detected speed peak as a contact
-   anchor and apply a strict limit inside a contact window with a looser
-   advisory limit elsewhere. Sketched constants:
-   `GATE_CONTACT_WINDOW_SECONDS = 0.25`,
-   `GATE_MAX_CONTIGUOUS_GAP_OUTSIDE_SECONDS = 0.50`.
-2. ~~**The speed signal does not gate on visibility.**~~ **Closed Day 9** — see
-   the Day 9 entry. `compute_wrist_speed` checked only `detected`, which is
-   always True. On IMG_7704 this was moot (zero gated frames), but on any clip
-   with occlusion the inferred coordinates entered the differencing. This
-   caused the 13.03 phantom peak on IMG_7701 and would have recurred on court
-   footage, where occlusion is structural.
-3. **`PHASE3_GATE` / `gate_for_phase3` in `angles.py` are superseded** by the
-   config constants and are no longer called. Either delete them or make them
-   read from config — two sources of truth for the same thresholds will drift.
-4. ~~**`trunk` is defined as (right_shoulder, right_hip, right_knee)**, which is
-   near-collinear standing upright. Open since Day 7; blocks interpretation of
-   MPC state vector output.~~ **Closed Day 10** — see the Day 10 entry.
-   Redefined as the angle between the shoulder line and the hip line (four
-   points: both shoulders, both hips), which required expanding the Kalman
-   filter bank to track `left_shoulder` / `left_hip` in addition to the right
-   side.
-5. **`config.DATABASE_URL` and `database.py` disagree about the database
-   path.** `database.py` carries its own connection string pointing at
-   `backend/` and never reads the config constant. Day 7 and Day 8 each
-   reasoned about which file was live and each got it wrong, in opposite
-   directions. `database.py` should read `config.DATABASE_URL`.
-6. **`create_all` does not migrate.** Adding `Task.perception_meta` required
-   deleting the database. Fine now, impossible after deployment — Alembic or a
-   hand-written migration step is needed before Phase 6.
+### Visibility gating in `compute_wrist_speed`
 
-### Blockers
+Before this fix the speed signal only checked `frames[i]["detected"]`, which
+self-occlusion frames satisfy. Untrusted coordinates entering the differencing
+is what produced the 13.03 phantom peak on IMG_7701.
 
-1. **Still no real tennis footage.** *(Resolved Day 9 — see below.)* Framing,
-   sharpness, occlusion and clip qualification are all solved — on an indoor
-   proxy. The shooting protocol above is now specific enough to execute.
-2. **`backend/reference/forehand.json` is still empty.** Unchanged since Day 6.
-   Both candidate source clips failed the duplicate-frame check. Angles are
-   time-independent, so a time-stretched clip is not automatically disqualified
-   as a reference source — but neither candidate has been verified to
-   demonstrate correct technique, which is the harder requirement. **DTW cannot
-   run without this**, so it blocks Phase 3 as hard as blocker 1.
-   **Day 10 update:** a clearly-flagged synthetic placeholder
-   (`synthetic_placeholder: true`, with a loud warning printed on every load)
-   was generated so the rest of the pipeline could be built and exercised
-   end-to-end without waiting on this. That is a testing convenience, not a
-   resolution — every DTW distance, deviation curve, and MPC correction
-   produced so far is numerically meaningless until a real, verified reference
-   swing replaces it.
-3. **Segmentation parameters are still untuned.** They produce correct results
-   on IMG_7704, but that is a proxy clip; the values remain the Day 6
-   placeholders converted to seconds.
+A position is now trusted only if it is a genuine observation with wrist
+visibility >= `VISIBILITY_GATE`, or a short interpolated fill (already bounded
+by `MAX_INTERPOLATION_GAP_SECONDS`). Untrusted frames become NaN; `np.diff`
+propagates NaN both ways, so each excluded frame widens the notch by one frame
+each side. **Accepted cost — a short flat notch is a much smaller failure mode
+than a fabricated peak.**
 
-### Day 9 — Next Session
-
-- [x] Add visibility gating to `compute_wrist_speed` (design gap 2) — needed
-      before any court footage, where occlusion is structural. **Done Day 9,
-      regression-clean on IMG_7718 (which has no low-visibility frames to
-      exercise it); not yet verified against footage with real occlusion.**
-- [ ] Decide on the phase-aware gate (design gap 1)
-- [ ] Remove or redirect `PHASE3_GATE` / `gate_for_phase3` in `angles.py`
-- [x] Settle the `trunk` definition question — **Done Day 10**, see the Day 10
-      entry and the closed design gap 4 above.
-- [ ] Point `database.py` at `config.DATABASE_URL` (design gap 5)
-- [ ] Add Alembic before the Phase 6 deploy (design gap 6)
-- [x] Shoot real tennis footage per the protocol above — **`IMG_7718.mov`,
-      Day 9.**
-- [ ] Source the reference video for `forehand.json` — still open; a
-      synthetic placeholder was added Day 10 to unblock everything downstream,
-      see blocker 2 above and the Day 10 entry.
-- [x] Start `kalman_filter.py` — **Done Day 10**, expanded to 24 filters (8
-      joints × x,y,z, not the 18 planned here) once the trunk redefinition
-      required tracking `left_shoulder` / `left_hip` too. Per-axis R from
-      `KALMAN_MEASUREMENT_STD_M`, Q from `KALMAN_ACCEL_STD_M_S2` and dt, as
-      planned.
-
-### README corrections outstanding *(live list — supersedes earlier copies)*
-
-- §3.1 filter count 12 → 24 (18 was itself already stale — see the Day 10
-  entry for why the joint count grew again after the trunk redefinition)
-- §3.2 code sample still shows the hand-written peak loop and frame-count
-  parameters
-- §3.3 / appendix DTW sample code calls `dtw_ndim.best_path(paths)`, which
-  does not exist in `dtaidistance==2.4.0` — confirmed by installing the pinned
-  version and inspecting `dir(dtw_ndim)` vs `dir(dtw)`. The correct call is
-  `dtw.best_path(paths)`. See the Day 10 entry.
-- §3.4 MPC sample code declares a rate constraint (`MPC_MAX_RATE_DEG`) in its
-  docstring/comments but never actually implements it in the
-  `scipy.optimize.minimize` call. See the Day 10 entry.
-- §4 directory listing omits `config.py`, `database.py`, `schemas.py`,
-  `pipeline.py`, `angles.py`, `diagnose.py`, `check_gate.py`, `check_clip.py`,
-  `overlay_debug.py`, `bone_cv.py`, `kalman_filter.py`, `mpc_controller.py`,
-  `trajectory_aligner.py`
-- §5 result JSON says `status_estimation`; `schemas.py` uses
-  `state_estimation`. README must match or the frontend will bind to the wrong
-  field.
-- §8 dependency list is missing `pydantic`
-
----
-
-## Day 9 — Design Gap 2 Closed, First Real Tennis Footage Passes Phase 2
-**Status:** Complete — Phase 2 (Day 10) milestone now met on real tennis
-footage, not just a proxy clip. Blocker 1 from Day 8 is resolved.
-
-### Summary
-
-Two things happened this session: `compute_wrist_speed` was fixed to gate on
-landmark visibility (design gap 2, open since Day 8), and the first real
-tennis clip — `IMG_7718.mov` — was qualified and run through the full
-perception pipeline.
-
-### Design gap 2 closed: visibility gating in `compute_wrist_speed`
-
-Before this fix, the wrist-speed signal only checked
-`frames[i]["detected"]`, which self-occlusion frames satisfy — MediaPipe
-returns a confident detection carrying an inferred, low-visibility coordinate
-rather than reporting a miss (the same "100% detection does not mean 100%
-usable frames" lesson from Day 6 and Day 8). Untrusted coordinates entering
-the differencing is what produced the 13.03 phantom speed peak on
-`IMG_7701.mov` (2.5x the two genuine peaks, from the same swing repeated).
-
-Fix: a position is now trusted only if it is a genuine observation with wrist
-visibility >= `VISIBILITY_GATE`, or a short interpolated fill
-(`interpolated=True`, already bounded by `MAX_INTERPOLATION_GAP_SECONDS` and
-deliberately left untouched — that gap-filling behaviour was validated on
-Day 8 and is a separate concern from design gap 2). Untrusted frames become
-NaN; `np.diff` propagates NaN into the diff on both sides of an untrusted
-frame, so each excluded frame widens the resulting zero-notch by one frame in
-each direction. Accepted cost — a short flat notch in the speed signal is a
-much smaller failure mode than a fabricated peak.
-
-`detect_swings` and `describe_peaks` both call `compute_wrist_speed`
-internally and inherit the fix with no changes of their own.
+`detect_swings` and `describe_peaks` inherit the fix with no changes.
 
 ### Regression check
+`IMG_7718.mov` has zero low-visibility frames, so it cannot exercise the new
+branch — but it is a clean zero-regression check. Output identical before and
+after: swing_count 3, segments `[94,253]` / `[339,498]` / `[568,726]`.
 
-`IMG_7718.mov` has zero low-visibility frames (see below), so it cannot
-exercise the new gating branch — but it is a clean zero-regression check: the
-fix must not change anything on a clip where the gate never fires.
-
-| | before fix | after fix |
-|---|---|---|
-| check_gate.py | elbow/knee/shoulder usable 1.000, 0 gated frames, PASS | identical |
-| swing_count | 3 | 3 |
-| swing 0 | frames [94, 253], peak 154 | identical |
-| swing 1 | frames [339, 498], peak 399 | identical |
-| swing 2 | frames [568, 726], peak 628 | identical |
-
-Output is identical, as expected. **This does not verify the gating logic
-actually removes a phantom peak** — only that it does not disturb footage
-without occlusion. That verification is still open: a future clip with
-genuine self-occlusion (structural on a forehand, per Day 8) is needed to
-confirm the fix does what it is meant to, rather than being merely inert.
+**This does not verify the gating logic actually removes a phantom peak** — only
+that it does not disturb footage without occlusion. Still open.
 
 ### First real tennis clip: IMG_7718.mov
+`check_clip.py`: 3840x2160, 59.98 fps, 727 frames, duplicate ratio 0.000,
+effective fps 60.0. PASS.
 
-`check_clip.py`: 3840x2160, 59.98 fps container, 727 frames, duplicate ratio
-0.000, effective fps 60.0 — a genuine high-rate capture, not time-stretched.
-PASS.
+`check_gate.py`: elbow/knee/shoulder all 1.000 usable, 0 gated, 0 low-vis.
+PASS — the cleanest result of any clip tested, real or proxy.
 
-`check_gate.py`: elbow/knee/shoulder all 1.000 usable, 0 saturated, 0
-out-of-range, 0 low-vis, longest gated run 0 frames for all three joints.
-PASS — the cleanest result of any clip tested to date, real or proxy.
+Full perception pipeline: detection_rate 1.0, 0 interpolated, 3 swings matching
+3 performed. Neither end truncated — the Day 8 "2 seconds of idle" protocol
+worked.
 
-Full perception pipeline via `POST /api/upload?perception_only=true`:
-`detection_rate` 1.0, `interpolated_frames` 0, 3 swings detected — matching 3
-swings actually performed. Neither end of the take was truncated: swing 0
-starts exactly at `peak - pre_frames` (no clipping at the head), and swing 2
-ends at frame 726 against an ideal end of 727 (the video has 727 frames,
-indices 0–726) — a 1-frame difference, not the multi-frame truncation seen on
-Day 8's `IMG_7704` swing 3. The "leave 2 seconds of idle at both ends"
-protocol from Day 8 worked.
-
-### Milestone status
-
-**Phase 2 (Day 10) is MET — closed.** The README §7 criterion ("video outputs
-per-frame joint data + auto swing segmentation") is now demonstrated on real
-tennis footage, which Day 8 explicitly could not claim. Blocker 1 ("still no
-real tennis footage") from Day 8 is resolved by `IMG_7718.mov`.
-
-Two things this closure does **not** cover, and should not be read as
-covering:
-
-- Segmentation parameters have now been validated on exactly two clips (one
-  indoor proxy, one real swing), both the same person and setup. Robustness
-  across distance, camera angle, and swing speed is still unverified.
-- The visibility-gating fix (design gap 2) is code-complete and
-  regression-clean, but its actual effect is unverified — no clip tested so
-  far has exercised the gated branch. This is not a blocker for Phase 2
-  closure (Phase 2's own milestone does not require it), but it should not be
-  treated as "verified" until a clip with real occlusion runs through it.
-
-### Carried forward, unaffected by this closure
-
-Blocker 2 (`backend/reference/forehand.json` still empty) remains open and
-blocks Phase 3 DTW work, not Phase 2. Design gaps 1, 3, 4, 5, 6 (phase-aware
-gate, dead `PHASE3_GATE` code, `trunk` definition, `database.py` /
-`config.DATABASE_URL` mismatch, missing Alembic) are all still open; none of
-them block Phase 2's closure.
-
-### Next
-
-- Start `kalman_filter.py` (Phase 3) — does not depend on the reference
-  trajectory, so it can proceed while blocker 2 is open
-- Source the reference video for `forehand.json` — still the harder of the
-  two Phase 3 blockers
-- When occluded court footage is eventually shot, use it to actually exercise
-  (not just regression-check) the design gap 2 fix
+### Milestone
+**Phase 2 (Day 10) MET — closed** on real tennis footage. Two things this does
+not cover: segmentation parameters are validated on exactly two clips, same
+person and setup; and the gating fix remains unverified in effect.
 
 ---
 
-## Day 10 — Phase 3 Core: Kalman, MPC, DTW, Trunk Rotation, Full Pipeline Wiring
-**Status:** Complete — Phase 3's four remaining stages (filtering, aligning,
-controlling, plus their assembly into `run_pipeline`) are code-complete and,
-for the first time, verified end-to-end on real tennis footage. Blocker 2
-(no real reference video) is still open; a clearly-flagged synthetic
-placeholder stands in for it.
+## Day 10 — Phase 3 Core: Kalman, MPC, DTW, Trunk Rotation, Pipeline Wiring
+**Status:** Complete — all four stages verified end to end on real footage
 
-### Summary
-
-Four algorithm modules were built and independently validated before being
-wired into the pipeline: `kalman_filter.py`, `mpc_controller.py`,
-`trajectory_aligner.py`, and a trunk-rotation rewrite inside `angles.py`.
-Each was checked against synthetic data or a CLI smoke test on its own,
-deliberately before touching `pipeline.py`, because the pipeline was already
-known to be blocked on the filtering stage and there was no way to exercise a
-newly-wired stage without also exercising every stage before it.
-
-Wiring `_stage_aligning` and `_stage_controlling` into `run_pipeline`,
-against real `models.py` JSON-column expectations, surfaced three real bugs —
-none of them in the algorithm modules themselves, all of them in the
-integration path around them. The first full end-to-end run (all four stages,
-real footage, on `IMG_7718.mov`) did not succeed until all three were found.
+Four modules were built and independently validated **before** being wired into
+the pipeline, deliberately, because the pipeline was already blocked at the
+filtering stage and there was no way to exercise a newly-wired stage without
+also exercising every stage before it.
 
 ### Kalman filter bank
+Constant-velocity model per (joint, axis); Q and R built from config and the
+clip's own dt at runtime. **Trust criterion:** a frame drives an update only if
+it is a genuine, non-interpolated observation with visibility >=
+`VISIBILITY_GATE`; everything else is predict-only.
 
-`backend/kalman_filter.py`. Constant-velocity model per (joint, axis), Q and R
-built from `KALMAN_ACCEL_STD_M_S2` / `KALMAN_MEASUREMENT_STD_M` and the clip's
-own dt at runtime — the Day 8 fps-independence decision applied for real
-here. Trust criterion: a frame only drives an update step if it is a genuine,
-non-interpolated observation with visibility >= `VISIBILITY_GATE`; every other
-frame (interpolated fill, low-visibility, undetected) is predict-only. This is
-deliberately a different rule from the Day 9 fix to `compute_wrist_speed`,
-which trusts short interpolated fills — the wrist-speed signal is a
-difference over a short window where a linear fill is a reasonable stand-in,
-but a Kalman update is supposed to be correcting the model against a real
-measurement, and an interpolated value is not one.
+This is deliberately a **different rule from Day 9's** `compute_wrist_speed`,
+which trusts short interpolated fills. The speed signal is a difference over a
+short window where a linear fill is a reasonable stand-in; a Kalman update is
+supposed to correct the model against a real measurement, and an interpolated
+value is not one.
 
-Validated against `IMG_7718.mov` via the module's own CLI:
-
-```
-right_shoulder  0.0083
-right_elbow     0.0147
-right_wrist     0.0275
-right_hip       0.0015
-right_knee      0.0058
-right_ankle     0.0080
-```
-
-RMSE (metres) rises hip -> shoulder -> knee -> ankle -> elbow -> wrist, which
-is the expected ordering — distal joints move faster and get noisier
-measurements. Nothing here required any change once trunk rotation (below)
-expanded the tracked set; the two new joints came out equally sane:
-
-```
-left_shoulder   0.0082
-left_hip        0.0015
-```
-
-Both mirror their right-side counterparts almost exactly, which is the
-expected result for a person swinging with roughly bilateral posture through
-a stance — a useful sanity check that the new filters are not measuring
-something different from the old ones.
+RMSE (metres) on IMG_7718: hip 0.0015 < knee 0.0058 < ankle 0.0080 < shoulder
+0.0083 < elbow 0.0147 < wrist 0.0275 — the expected ordering, distal joints
+noisier. Left-side counterparts mirror the right almost exactly (left_shoulder
+0.0082, left_hip 0.0015), a useful sanity check.
 
 ### Trunk rotation redefined — design gap 4 closed
 
-Design gap 4 (open since Day 7) was that `trunk` was defined as
-`(right_shoulder, right_hip, right_knee)`, a three-point angle that is
-near-collinear standing upright and therefore did not measure rotation at
-all. Fixing it required first reading `angles.py` rather than trusting the
-DEVLOG's own prior description of it — the "trunk" key did not exist in
-`build_chains()` at all by this point; it had apparently been retired at some
-earlier session and never replaced, contradicting what Day 6/7 implied about
-it. Always read the file, not the log.
+Fixing it required first **reading `angles.py` rather than trusting this log's
+own description of it** — the "trunk" key did not exist in `build_chains()` at
+all by that point, having been retired at some earlier session and never
+replaced. **Always read the file, not the log.**
 
-New definition: the angle between the shoulder line (`left_shoulder` ->
-`right_shoulder`) and the hip line (`left_hip` -> `right_hip`), which is what
-"trunk rotation" actually means biomechanically — how far the shoulders have
-turned relative to the hips, not a bent-forward/backward angle at one hip.
-This needs four points instead of three, and two of them (`left_shoulder`,
-`left_hip`) were not previously tracked at all — only the right side was.
+New definition: the angle between the shoulder line and the hip line (four
+points), which is what trunk rotation means biomechanically. Consequences:
+`TRACKED_JOINTS` grew from 6 joints (18 filters) to 8 (24 filters);
+`angles.py` gained `compute_trunk_rotation()` and `ANATOMICAL_RANGE["trunk"] =
+(0, 120)`.
 
-Consequences:
-- `config.TRACKED_JOINTS` / `LANDMARK_INDICES` grew from 6 joints (18
-  filters, per Day 8) to 8 joints (24 filters).
-- `angles.py` gained `compute_trunk_rotation()` and an `ANATOMICAL_RANGE`
-  entry `"trunk": (0.0, 120.0)`.
-- `compute_series()` now computes `out["trunk"]` per frame alongside the
-  existing chains.
-
-Verified on synthetic geometry before touching real data: a square arrangement
-of the four points (shoulders and hips parallel) returns 0.0°; rotating the
-shoulder pair 45° and 90° relative to the hip pair returns 45.0° and 90.0°
-exactly. `MPC_STATE_JOINTS` already included `"trunk"` (config predates this
-fix), so `mpc_controller.py` needed no changes at all — it had been carrying
-a joint name that `angles.py` could not actually produce for two sessions.
+Verified on synthetic geometry first: parallel returns 0.0°, rotating 45° and
+90° returns exactly those. `MPC_STATE_JOINTS` already included `"trunk"`, so
+`mpc_controller.py` needed no change — **it had been carrying a joint name
+`angles.py` could not produce for two sessions.**
 
 ### MPC controller
-
-`backend/mpc_controller.py`. `SwingMPC`, receding-horizon, SLSQP-solved,
-linearised `A = I`, `B = -I * dt`. Bounds at `MPC_MAX_CORRECTION_DEG`; a rate
-constraint at `MPC_MAX_RATE_DEG` between consecutive horizon steps, which
-README §3.4 declares in its docstring but never actually implements in the
-`scipy.optimize.minimize` call — a real gap in the README's own sample code,
-now added to the outstanding-corrections list above.
-
-Validated via `convergence_demo()`: correction norm 40.336 -> 24.335 over 20
-steps; elbow and knee pin at the ±15° bound (large error relative to the small
-per-step control authority under `dt`-scaled dynamics), trunk decays out of
-the bound as its error shrinks. Matched an independent sandbox re-derivation
-exactly before being trusted.
+`SwingMPC`, receding-horizon, SLSQP, linearised `A = I`, `B = -I*dt`. Bounds at
+`MPC_MAX_CORRECTION_DEG`; a rate constraint at `MPC_MAX_RATE_DEG`, which README
+§3.4 declares in its docstring but never implements. *(Both the units and the
+rate constraint were revisited on Day 12.)*
 
 ### DTW trajectory aligner
+Two bugs in README's own sample code / in design:
 
-`backend/trajectory_aligner.py`, using `dtaidistance==2.4.0` as pinned in
-README §8. `align_trajectories()` computes `dtw_ndim.warping_paths()` then the
-best path through them — and here is the second real bug in README's own
-sample code: it calls `dtw_ndim.best_path(paths)`, but `dtw_ndim` has no
-`best_path` function in this version. Confirmed by installing the pinned
-version in a sandbox and inspecting `dir(dtw_ndim)` against `dir(dtw)`
-directly rather than guessing from a stack trace. The correct call is
-`dtw.best_path(paths)` — `best_path` lives on the single-dimension module and
-works fine against the multi-dimensional cost matrix `warping_paths()`
-returns.
+- `dtw_ndim.best_path(paths)` **does not exist** in `dtaidistance==2.4.0`.
+  Confirmed by installing the pinned version and inspecting `dir(dtw_ndim)` vs
+  `dir(dtw)` rather than guessing from a stack trace. Correct call is
+  `dtw.best_path(paths)`.
+- `_dense()` must not filter each joint independently — that produces per-joint
+  lists of different lengths whenever different joints lose different frames,
+  breaking the `(T, D)` array. Fixed with one shared `keep` index: a frame
+  survives only if every joint is usable. **Same "never invent data" principle
+  as interpolation, extended to alignment.**
 
-A second bug was caught during design, not from a runtime error:
-`_dense()`, which drops frames unusable for any tracked joint before handing
-the series to DTW, must not filter each joint independently. Doing so
-produces per-joint lists of different lengths whenever different joints lose
-different frames, which breaks the `(T, D)` array DTW needs. Fixed by
-computing one shared `keep` index list — a frame survives only if every
-joint is usable at that index — applied uniformly across all joints. This is
-the same "never invent data" principle Day 6-9 applied to interpolation,
-extended to alignment: rather than filling in a plausible value for the
-missing joint, the whole frame is dropped from every joint's series so no
-comparison is ever made against fabricated data.
+Validated on two synthetic cases: near-identical swing (max deviation 2.29°)
+and elbow offset +20° throughout (21.35°, correctly localised).
 
-Validated via `self_check()` against two synthetic cases: a near-identical
-swing (max deviation 2.29°, correctly small) and a deliberately flawed case
-with the elbow offset +20° throughout (max deviation 21.35°, correctly large
-and correctly localised to the elbow joint). Both PASS.
+### Three integration bugs
 
-### Synthetic placeholder reference
+All three in how `pipeline.py` drives the modules, none in the modules.
 
-Blocker 2 (no verified real reference swing) is still open — see the updated
-blocker entry in the Day 8 section. To avoid blocking the rest of Phase 3 on
-it, `generate_placeholder_reference()` writes `backend/reference/forehand.json`
-with `"synthetic_placeholder": true` and a fixed warning string, and
-`load_reference()` prints that warning to stderr on every single load, not
-just the first. The goal is that this can never be quietly mistaken for real
-data three weeks from now — every number it produces is meaningless until a
-real clip replaces it, and the loud warning is meant to make that
-impossible to forget mid-debugging, which is exactly what happened during
-this session's own diagnosis (see below).
+**Symptom:** a real upload advanced cleanly to `controlling / 85` and sat there
+indefinitely — no error, no CPU, no output.
 
-### Pipeline wiring
+**Wrong hypothesis:** a BLAS/threading deadlock in SLSQP inside a background
+worker thread. Plausible — 0% CPU with no error is a classic native-deadlock
+signature — and single-threaded BLAS env vars plus a timeout wrapper were added
+on that basis. Two `py-spy dump` captures showed every thread genuinely idle,
+which in hindsight was the correct signal that no deadlock existed.
 
-`_stage_aligning` and `_stage_controlling` implemented in `pipeline.py`,
-computing both `state_estimation` (raw vs. filtered trajectories,
-`kalman_rmse` as a scalar mean plus a per-joint breakdown) and
-`error_analysis` (`dtw_distance`, `deviation_curve`, `max_deviation`,
-`alignment_path`, `joints_used`, `joints_excluded`) from the same per-swing
-angle-series pass, to avoid computing angles twice. Key names were checked
-against `models.py`'s `sync_denormalised_fields()`, which reads
-`state_estimation.get("kalman_rmse")` (must be a plain float, not the
-per-joint dict) and `error_analysis.get("dtw_distance")` (exact key) —
-getting either wrong would not raise an error, it would just leave the
-denormalised columns silently null.
+1. **Timeout wrapper used `with ThreadPoolExecutor(...)`.** Exiting the `with`
+   block calls `shutdown(wait=True)`, which blocks until every submitted thread
+   finishes — including a hung one, silently defeating the timeout. Fixed by
+   managing the executor manually and calling `shutdown(wait=False)`.
+2. **The actual root cause:** `run_pipeline`'s success path never called
+   `_enter(db, task, TaskStage.DONE)`. The MPC solve was fast the whole time;
+   the task finished within seconds. **Nothing was ever hung — the database row
+   simply never received the update saying so.**
+3. **Stale relationship cache.** `_write_perception` reads `task.swings` early,
+   triggering SQLAlchemy's cached load, then adds new rows via `db.add(swing)`
+   with a plain FK rather than through the relationship. Setting a FK column
+   directly does not update an already-loaded parent-side collection. The
+   assemble loop's `zip(task.swings, ...)` iterated zero times — no exception,
+   since zipping an empty sequence is valid, **just silently wrong.** Fixed by
+   re-querying instead of trusting the cache.
 
-`current_error` for `_stage_controlling` is the **mean** deviation per joint
-across the full aligned path, not the deviation at a single contact frame.
-README §3.4 literally says "current_error: joint angle deviation at CURRENT
-FRAME", implying a single instant — but design gap 1 (no phase segmentation)
-is still open, so there is no principled way yet to pick which path step is
-"contact". Documented in the code as a v1 simplification to revisit once
-phase segmentation exists.
+> **Lesson: "stuck at a stage with 0% CPU and no error" has two very different
+> causes with an identical symptom — a genuine deadlock, and a job that
+> finished correctly but never told the database. The second is far more common
+> and costs one read of the success path to check, versus BLAS env vars, a
+> timeout wrapper and two elevated py-spy captures.**
 
-### Three integration bugs found getting the first end-to-end run to complete
+Both fixes were kept anyway — they are correct defensive measures.
 
-None of these are in the four algorithm modules above — all three are in how
-`pipeline.py` drives them. Finding them took three separate rounds of
-diagnosis, and the first two rounds pursued the wrong hypothesis, which is
-worth recording so it is not repeated.
+### Verification
+All three swings returned non-empty state/error/control. `joints_used =
+["elbow","knee","shoulder","trunk"]`, `joints_excluded = []` — trunk rotation
+participated in DTW correctly on its first real-data run.
 
-**Symptom:** after wiring, a real upload of `IMG_7718.mov` (not
-`perception_only`) advanced cleanly through perceiving, filtering and
-aligning, then sat at `"status": "processing", "stage": "controlling",
-"progress": 85` indefinitely — no error, no CPU usage, no console output
-beyond normal request logs.
+Corrections clustered near the ±15° bound. **Expected, not a new bug:** the
+synthetic placeholder reference held constant angles, so DTW reported large
+deviations and the controller saturated. **None of the numbers were meaningful.**
+What was verified is that data flows correctly through all four stages with the
+right shapes and keys.
 
-**Wrong initial hypothesis:** a BLAS/threading deadlock in
-`scipy.optimize.minimize` (SLSQP) running inside a FastAPI/Starlette
-background-task worker thread on Windows. This looked plausible — 0% CPU
-with no error is a classic native-deadlock signature — and both `main.py`
-(single-threaded BLAS env vars, set as the literal first lines of the file,
-before any other import) and a wall-clock timeout wrapper around the solve
-call were added on this basis. Two `py-spy dump` captures, taken while the
-task was reportedly still stuck, both showed every thread genuinely idle —
-which in hindsight was the correct signal that no deadlock existed, but was
-initially read as inconclusive because the symptom so strongly resembled a
-hang that "the process finished and nothing is wrong with the threads" did
-not seem like a candidate explanation yet.
-
-**Bug 1 (real, worth keeping the fix even though it was not the root cause):**
-the timeout wrapper used `with concurrent.futures.ThreadPoolExecutor(...) as
-ex:`. Exiting a `with` block on a `ThreadPoolExecutor` always calls
-`shutdown(wait=True)`, which blocks until every submitted thread finishes —
-including one that is genuinely hung, which would silently defeat the
-timeout entirely regardless of the `future.result(timeout=...)` call inside
-it. Fixed by managing the executor manually and calling
-`shutdown(wait=False)` after a timeout, so a truly hung thread leaks (harmless
-— it dies with the process) instead of blocking the caller:
-
-```python
-def _solve_with_timeout(mpc, current_error, timeout_seconds=10.0):
-    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    future = ex.submit(mpc.solve_dict, current_error)
-    try:
-        result = future.result(timeout=timeout_seconds)
-    except concurrent.futures.TimeoutError:
-        ex.shutdown(wait=False)
-        raise TimeoutError(f"MPC solve exceeded {timeout_seconds}s ...")
-    else:
-        ex.shutdown(wait=False)
-        return result
-```
-
-**Bug 2 (the actual root cause of the "hang"):** `run_pipeline`'s success
-path never called `_enter(db, task, TaskStage.DONE)` after the final assemble
-loop. Compare the early-exit branch for `perception_only`, which does call
-it — the full-run branch simply fell through the bottom of the `try` block
-into `finally: db.close()` with no explicit commit and no stage advance.
-The MPC solve itself was fast the entire time (matching the independent CLI
-verification of `mpc_controller.py`); the task genuinely finished within a
-second or two of entering `"controlling"`. Nothing was ever hung. The
-database row simply never received the update that would have said so, so it
-sat at its last successfully-entered stage forever, and every symptom —
-0% CPU, no error, idle threads on every `py-spy` capture — followed from
-that. Fixed with one added line after the assemble loop:
-
-```python
-        _enter(db, task, TaskStage.DONE)
-
-    except Exception as exc:
-```
-
-**Bug 3 (found once Bug 2 got the task to actually complete):** the first
-`"completed"` result had all three of `state_estimation`, `error_analysis`
-and `control_output` sitting at `{}` for all three swings — the assemble
-loop had run, but as a no-op. Cause: `_write_perception` reads `task.swings`
-once early on (`for existing in list(task.swings): db.delete(existing)`),
-which triggers SQLAlchemy's first, and therefore cached, load of that
-relationship for the rest of the session — then adds the new `Swing` rows via
-`db.add(swing)` with a plain `task_id=task.id` foreign key, not through the
-ORM relationship (`task.swings.append(...)`). Setting a foreign key column
-directly does not update an already-loaded parent-side collection cache.
-`task.swings`, read again later in `run_pipeline`'s assemble loop, still
-returned the stale (empty, pre-insert) collection, so `zip(task.swings,
-state_estimations, error_analyses, control_outputs)` iterated zero times —
-no exception, since zipping against an empty sequence is valid, just silently
-wrong. Fixed by re-querying fresh instead of trusting the cached relationship:
-
-```python
-        swings = (
-            db.query(Swing)
-            .filter(Swing.task_id == task.id)
-            .order_by(Swing.swing_index)
-            .all()
-        )
-        for swing, state, error, control in zip(
-            swings, state_estimations, error_analyses, control_outputs
-        ):
-            ...
-```
-
-**Lesson, stated generally so it applies next time:** "stuck at a stage with
-0% CPU and no error" has (at least) two very different causes that produce
-an identical symptom — a genuine deadlock, and a background job that finished
-correctly but never told the database. The second is far more common than
-the first and far cheaper to check first: it costs one read of the function's
-success path, versus BLAS environment variables, a timeout wrapper, and two
-administrator-elevated `py-spy` captures. Both fixes (Bug 1's timeout
-wrapper, the single-threaded BLAS env vars in `main.py`) are being kept
-regardless — they are correct defensive measures even though they were not
-what was actually wrong this time — but the next unexplained hang should
-check for a missing terminal state-transition before reaching for a
-threading diagnosis.
-
-### Verification — first full end-to-end completed run
-
-`IMG_7718.mov`, full pipeline (not `perception_only`):
-
-```
-POST /api/upload            -> task_id
-GET  /api/task/{id}  (poll) -> processing/perceiving -> ... -> completed/done/100
-GET  /api/result/{id}
-```
-
-All three swings returned non-empty `state_estimation`, `error_analysis` and
-`control_output`. Structure checked field by field:
-`raw_trajectories` / `filtered_trajectories` present per joint with
-frame-length series of plausible angle values (right elbow roughly 90-160°
-across swing 0, consistent with a forehand's backswing-to-follow-through
-range); `kalman_rmse` a scalar, `kalman_rmse_by_joint` a per-joint dict;
-`dtw_distance`, `max_deviation` (`{"joint": "shoulder", "path_index": 89,
-"value": 51.8}` on swing 0), `alignment_path`, `joints_used` =
-`["elbow", "knee", "shoulder", "trunk"]`, `joints_excluded` = `[]` — trunk
-rotation participated in DTW alignment correctly on its first real-data run;
-`control_output.mpc_targets` present for all three MPC state joints with
-`current_deviation` and `recommended_correction`, corrections clustered near
-the ±15° bound.
-
-**The correction values being pinned near the bound is expected, not a new
-bug.** The synthetic placeholder reference holds constant angles (elbow 45°,
-knee 45°, shoulder 45°, trunk 30° throughout) that do not resemble a real
-forehand's angle curve, so DTW reports large deviations against it and the
-MPC controller saturates its per-step correction — exactly the large-error
-saturation behaviour independently verified in `mpc_controller.py`'s own
-`convergence_demo()`. **None of the numbers in this result are meaningful.**
-What is verified is that data flows correctly through all four stages, with
-the right shapes and the right keys, on real footage, for the first time.
-
-### Milestone status
-
-Phase 3's core pipeline — filtering, aligning, controlling, and their
-assembly into a single completed task — is code-complete and, for the first
-time, demonstrated end-to-end on real tennis footage rather than only on
-synthetic per-module tests. This is not the same as Phase 3 being *finished*:
-blocker 2 (a real, verified reference swing) is still open, `scorer.py` /
-`feedback.py` are untouched (`score` stays `{}`), and design gaps 1, 3, 5, 6
-are all still open and unaffected by this session's work. Design gap 4
-(trunk definition) is closed — see above and the updated Day 8 entry.
-
-### Carried forward, unaffected by this session
-
-Design gaps 1 (phase-aware gate), 3 (dead `PHASE3_GATE` code), 5
-(`database.py` / `config.DATABASE_URL` mismatch), 6 (missing Alembic) are all
-still open. Blocker 3 from Day 8 (segmentation parameters validated on only
-two clips) is also unaffected.
-
-### Next
-
-- Source and verify a real reference video demonstrating correct forehand
-  technique for `forehand.json` — the single remaining item that makes every
-  number downstream of `_stage_aligning` and `_stage_controlling` meaningful
-  instead of a wiring smoke test. This is fundamentally a data-acquisition
-  task, not a coding one.
-- `scorer.py` / `feedback.py` — `Swing.score` has stayed `{}` through every
-  session so far; still out of scope until the reference video makes a score
-  meaningful.
-- Design gaps 1, 3, 5, 6 remain open; none block further Phase 3 work, all
-  are cheap to fix whenever there is a natural gap in the schedule.
-
-
-## Day 11 — Real Reference, Traceability, Pairwise Consistency, Phase 3 Notebooks
-**Status:** Complete — README §7's three Phase 3 milestones (Day 13 / 16 / 18)
-are met and the synthetic placeholder is gone. Two of this session's findings are
-negative results and are recorded as such.
-
-### Summary
-
-Traceability first: a `reference_id` now travels with every result. Then two
-references were built from real footage — one professional, one self — and the
-professional one turned out to need machinery the self one does not. The
-consistency score was reimplemented pairwise, because the reference-based version
-measured the reference's provenance rather than the player. Finally the three
-milestone notebooks were written, and two of them found things no amount of
-passing code had surfaced.
-
-### Files
-
-Created: `build_reference.py`, `dedup_frames.py`, `diff_hist.py`,
-`plot_angles.py`, `reference_self_test.py`, `run_check.py`, `make_notebooks.py`,
-`make_mpc_notebook.py`, and the three notebooks.
-Modified: `trajectory_aligner.py`, `pipeline.py`, `models.py`.
+`current_error` was the **mean** deviation across the full aligned path, not the
+deviation at contact. README §3.4 says "at CURRENT FRAME", but design gap 1 was
+open so there was no principled way to pick contact. *(Changed Day 12.)*
 
 ---
 
+## Day 11 — Real Reference, Traceability, Pairwise Consistency, Notebooks
+**Status:** Complete — README §7's Phase 3 milestones met; placeholder gone
+
 ### `reference_id`
 
-A bare `dtw_distance` says nothing about which reference produced it, and the
-reference was always going to change.
+A bare `dtw_distance` says nothing about which reference produced it.
 
 ```
 Roger-dedup_20260821_f65-172_c132_n200_bdedb62b
 └─ label ─┘ └─date─┘ └window┘└contact┘└─n─┘└─hash─┘
 ```
 
-The hash is taken over the joint series themselves, which catches what the
+The hash is taken over the **joint series themselves**, which catches what the
 readable half cannot: identical CLI arguments produce different numbers whenever
-anything upstream changes — a new `angles.py` definition, a different MediaPipe
-version, a re-cut source. **Hashing the output rather than the inputs is what
-makes the id honest.** Verified deterministic and sensitive to a 1e-7 change in
-one joint value. Re-running IMG_7718 afterwards returned all three distances
-bit-identical (536.6 / 514.3 / 503.7) — adding a key must not perturb a
-computation.
+anything upstream changes. **Hashing the output rather than the inputs is what
+makes the id honest.** Verified deterministic and sensitive to a 1e-7 change.
+Re-running IMG_7718 returned all three distances bit-identical — adding a key
+must not perturb a computation.
 
 **Bug found while wiring this.** `load_reference()` ended in
 `return data["joints"]`, correct when joints were all the file held. A built
 reference also carries `reference_id`, `contact_index` and `phase_bounds`, and
-all three were discarded at that boundary — including the two the phase-split
-aligner was about to need. Nothing failed: dropping keys from a dict is not an
-error, the information simply never arrived. Split into
-`load_reference_document()` plus a thin wrapper preserving old behaviour. Same
-shape as design gap 5 — two modules with different beliefs, nothing forcing
-agreement.
-
----
+all three were discarded at that boundary. **Nothing failed: dropping keys from
+a dict is not an error, the information simply never arrived.** Split into
+`load_reference_document()` plus a thin wrapper. Same shape as design gap 5.
 
 ### Sourcing a professional reference
 
-Three screen recordings of Federer practice footage. All failed `check_clip.py`
-(duplicate ratio 0.27–0.34, uneven run lengths 1/2/3/5) because screen-capturing
-at 30 fps a video playing at ~21 fps necessarily repeats frames. Per Day 8's
-recorded limitation this disqualifies anything time-derived but not a reference
-source, since angles are time-independent.
+Three Federer screen recordings, all failing `check_clip.py` (duplicate ratio
+0.27–0.34) because screen-capturing at 30 fps a video playing at ~21 fps
+necessarily repeats frames. Per Day 8's limitation this disqualifies anything
+time-derived but not a reference source.
 
 **The first dedup threshold was wrong and `check_clip.py` could not detect it.**
 `dedup_frames.py` dropped 0.391 against check_clip's 0.344 on the same clip:
-dedup used `INTER_AREA` (matching `analyzer.py`) while the measurement that set
-the threshold used `INTER_LINEAR`, moving the median frame difference from 1.141
-to 0.617. A threshold of 0.5 went from 44% of the median to 81% and started
-eating real frames. **A `check_clip` ratio of 0.000 does not prove the threshold
-was right — cutting harder only makes that number look better. It is blind to
-over-removal.** `diff_hist.py` was added so the threshold is read off the
-distribution. Settled at 0.30, keeping 187 of 274.
+dedup used `INTER_AREA` while the measurement that set the threshold used
+`INTER_LINEAR`, moving the median frame difference from 1.141 to 0.617.
 
-Gate on the deduplicated clip: all four joints `usable 1.000`, zero gated, zero
-interpolated — the cleanest to date and the first with trunk participating.
-`bone_cv.py` gave forearm CV_3D 0.151, second only to IMG_7704's 0.117, and this
-time the leg controls barely moved (thigh 0.036 vs 0.033), so unlike Day 8's
-comparison the arm numbers are attributable rather than confounded.
+> **A `check_clip` ratio of 0.000 does not prove the threshold was right —
+> cutting harder only makes that number look better. It is blind to
+> over-removal.**
 
----
+`diff_hist.py` was added so the threshold is read off the distribution. Settled
+at 0.30, keeping 187 of 274. Gate on the deduplicated clip: all four joints
+1.000 usable, and unlike Day 8's comparison the leg controls barely moved
+(thigh 0.036 vs 0.033), so the arm numbers are attributable rather than
+confounded.
 
 ### The wrist-speed signal is invalid on a deduplicated clip
 
 `plot_angles.py` put the speed peak at frame 174 of 187. Frame-by-frame
-inspection showed 174 to be deep follow-through. **Contact was at 132**,
-confirmed in `overlay_debug.py`, where the overlay reads `wrist speed 0.88` — one
-of the lowest readings in the clip, at the moment the wrist is fastest. Off by 42
-frames, and inverted: true contact 0.88 against a spurious peak of 4.4.
+inspection showed 174 to be deep follow-through. **Contact was at 132**, where
+the overlay reads wrist speed 0.88 — one of the lowest readings in the clip, at
+the moment the wrist is fastest. Off by 42 frames, and inverted.
 
 Two causes:
-
-1. **Uneven time sampling.** Surviving frames are 1, 2 or 3 source frames apart,
-   so displacement is decoupled from speed. `compute_wrist_speed` divides by a
-   nominal `dt` and cannot know this.
+1. **Uneven time sampling.** Surviving frames are 1, 2 or 3 source frames
+   apart, so displacement is decoupled from speed.
 2. **Unstable landmarks at high visibility.** Frames 174–186 show the elbow
    swinging 35° in two frames — anatomically impossible — with visibility 1.000
-   throughout, so the Day 9 gate never fired.
+   throughout, so Day 9's gate never fires.
 
-Recorded as **design gap 8**. Day 9's fix addressed only the low-visibility cause
-and remains, as that entry itself noted, unverified against real occlusion. A
-bone-length jump criterion would catch what visibility cannot. The second cause
-has a cheap repair not yet done: `dedup_frames.py` already writes
-`kept_frame_indices`, so `np.diff(kept)/source_fps` gives the true elapsed time.
+*(Design gap 8. A bone-length jump criterion would catch the first cause;
+`kept_frame_indices` fixes the second.)*
 
-Consequence: `build_reference.py` takes window and contact as ARGUMENTS and never
-calls `detect_swings`. Sourcing a reference is an n=1 offline task, and a human
-index beats a detector known to be wrong on this input.
-
----
+Consequence: `build_reference.py` takes window and contact as ARGUMENTS and
+never calls `detect_swings`. Sourcing a reference is an n=1 offline task, and a
+human index beats a detector known to be wrong on this input.
 
 ### Reading the angle curves changed the diagnosis
 
-Trunk was flat at 8–11° for frames 0–75, rose to 29.3° at 121, then fell.
-Shoulder and hip lines near-parallel through the opening 75 frames means the
-torso has not begun to turn — **that is not takeback, it is a neutral stance.**
-The real takeback is 75→121 and was fully captured. The earlier conclusion that
-the reference was "missing its takeback" was wrong.
+Trunk was flat at 8–11° for frames 0–75, rose to 29.3° at 121, then fell. Near-
+parallel shoulder and hip lines through the opening 75 frames means the torso
+has not begun to turn — **that is not takeback, it is a neutral stance.** The
+real takeback is 75→121 and was fully captured. The earlier conclusion that the
+reference was "missing its takeback" was wrong.
 
-Window settled at `[65, 172]`, contact 132. Trunk median rose 12.9 → 16.4 while
-the peak stayed at 29.1: dead time removed, coil kept. The tail was cut at 172
-because 174 onward is the unstable-landmark region, which costs some
-follow-through — elbow's minimum of 114.0 sits at the window edge, so the true
-minimum is outside it. Recorded so it is not later mistaken for a bug.
+Window settled at `[65, 172]`, contact 132. The tail was cut at 172 because 174
+onward is the unstable-landmark region, which costs some follow-through — elbow's
+minimum sits at the window edge, so the true minimum is outside it.
 
 **README §3.3 cannot be validated against this reference:**
 
@@ -1565,20 +806,16 @@ minimum is outside it. Recorded so it is not later mistaken for a bug.
 | knee 120–140° throughout | 114.1–154.5 | mostly outside |
 
 Three candidates, not separated: MediaPipe underestimates axial rotation (it
-lives on z, its weakest axis); the four-point trunk definition mixes rotation with
-tilt and forward bend, which `angles.py`'s docstring admits; or §3.3's numbers are
-placeholders like §8's pinned versions turned out to be.
-
----
+lives on z); the four-point trunk definition mixes rotation with tilt; or
+§3.3's numbers are placeholders like §8's pinned versions turned out to be.
 
 ### The professional reference needs subsequence alignment
 
-Against the Roger reference, IMG_7718's swings scored 536.6 / 514.3 / 503.7 with
-`max_deviation` at shoulder ≈ −50°, path indices 195 / 215 / 214 — the tail, in
-all three.
+Against the Roger reference, IMG_7718 scored 536.6 / 514.3 / 503.7 with
+`max_deviation` at shoulder ≈ −50° in the tail, all three.
 
-The first diagnosis blamed the phase ratio (reference 62/38 takeback/follow, user
-38/62). **Controlled experiments on synthetic curves disproved it:**
+The first diagnosis blamed the phase ratio. **Controlled experiments on
+synthetic curves disproved it:**
 
 | case | distance |
 |---|---|
@@ -1586,94 +823,75 @@ The first diagnosis blamed the phase ratio (reference 62/38 takeback/follow, use
 | ratio differs AND user runs past the reference's end | 291.6 |
 
 DTW absorbs a ratio difference almost for free — that is what it is for. And
-contact-anchored splitting does not help the second case: whole 291.630, split and
-recombined 291.630, identical.
+contact-anchored splitting does not help the second case (whole 291.630, split
+and recombined 291.630, identical).
 
-The cause is **endpoint mismatch**. The reference stops at deep follow-through
-(shoulder ≈ 78°); the user's segment continues to recovery (shoulder ≈ 27°). The
-endpoint constraint forces those poses together and crushes the entire recovery
-into the reference's last sample — precisely the `[103,162] … [122,162]` structure
-the paths showed. Structurally: **the reference covers the stroke, the user's
-segment covers padding + stroke + padding. This is subsequence alignment.**
+The cause is **endpoint mismatch**. The reference stops at deep follow-through;
+the user's segment continues to recovery. The endpoint constraint forces those
+poses together and crushes the entire recovery into the reference's last sample.
+**Structurally: the reference covers the stroke, the user's segment covers
+padding + stroke + padding. This is subsequence alignment.**
 
 Three fixes tested:
+- **psi endpoint relaxation.** Works, but distance falls monotonically and never
+  plateaus (603.6 → 475 → 385 → 310 → 252 for psi 0/30/60/90/120), so there is
+  no principled stopping point and **a large enough psi can always clip away the
+  worst part of a swing.** Rejected as scoring.
+- **Contact-anchored phase split.** Does not address this.
+- **Pose-matched trimming.** The reference's first and last samples each define
+  a pose in 4-D joint-angle space; find the nearest-matching user frame on the
+  correct side of contact. No magic constant, robust to the reference's unknown
+  slow-motion factor because poses are time-independent. 603.6 → 330.2 on the
+  synthetic test; head matched within 1 frame, tail overshot by 17 of 99 padding
+  frames. **Chosen but NOT implemented.**
 
-- **psi endpoint relaxation.** `dtaidistance==2.4.0` accepts `psi` despite an
-  opaque signature, including a 4-tuple for asymmetric relaxation; slot order
-  `(s1_begin, s1_end, s2_begin, s2_end)` was determined empirically. But distance
-  falls monotonically and never plateaus (603.6 → 475 → 385 → 310 → 252 for psi
-  0/30/60/90/120), so there is no principled stopping point and **a large enough
-  psi can always clip away the worst part of a swing.** Rejected as scoring.
-- **Contact-anchored phase split.** Does not address this. Still worth building
-  later for a different reason — it would give `_stage_controlling` a real contact
-  frame instead of the full-path mean README §3.4 does not ask for.
-- **Pose-matched trimming.** The reference's first and last samples each define a
-  pose in 4-D joint-angle space; find the nearest-matching user frame on the
-  correct side of contact. No magic constant, and robust to the reference's
-  unknown slow-motion factor because poses are time-independent — the property
-  Day 7 bought by moving to world landmarks. 603.6 → 330.2 on the synthetic test;
-  head matched within 1 frame, tail overshot by 17 of 99 padding frames because
-  the recovery ramp passes near the reference's final pose. A window of poses plus
-  a direction check would be more robust than the single-point match tested.
-
-**Chosen but NOT implemented.** Two consequences to record first: the trimmed
-window must be persisted and drawn in the overlay, because a mis-trim is only
-detectable by eye; and it makes the reference's boundaries the definition of "a
-stroke", so changing the reference window moves every user's window — which is
-what `reference_id` exists for.
-
----
+Two consequences to record first: the trimmed window must be persisted and drawn
+in the overlay, because a mis-trim is only detectable by eye; and it makes the
+reference's boundaries the definition of "a stroke", so changing the reference
+window moves every user's window — which is what `reference_id` exists for.
 
 ### Switching to a self-reference
 
-Rather than block, a second reference was built from IMG_7718 swing 0
-(`[94, 253]`, contact 154). Swing 1 was rejected for a single-frame 31° elbow jump
-(140.89 → 109.92 → 122.53, visibility 1.000 throughout — design gap 8 again);
-swing 2 for ending one frame from the clip end.
+A second reference was built from IMG_7718 swing 0 (`[94, 253]`, contact 154).
+Swing 1 was rejected for a single-frame 31° elbow jump at visibility 1.000
+(design gap 8 again); swing 2 for ending one frame from the clip end.
 
-A self-reference is cut by the same `detect_swings` code with the same
-`pre`/`post` parameters, so both series start and end in a neutral stance: the
-endpoint mismatch does not arise and no subsequence machinery is needed. Its
-contact index is also trustworthy, since duplicate ratio 0.000 makes the speed
-peak valid on this clip.
+A self-reference is cut by the same `detect_swings` with the same parameters, so
+both series start and end in a neutral stance: **the endpoint mismatch does not
+arise and no subsequence machinery is needed.**
 
 | | Roger reference | self-reference |
 |---|---|---|
 | swing 0 | 536.6 | **29.4** |
 | swing 1 | 514.3 | 101.5 |
 | swing 2 | 503.7 | 94.8 |
-| max_deviation | shoulder ≈ −50°, path tail | 7.9 / 17.0 / 13.4, path middle |
 
 **Roughly 90% of the earlier distances was endpoint artefact, not technique
 deviation.** Now measured rather than argued.
 
-Swing 0 at 29.4 is an end-to-end identity test — the reference was extracted from
-it, so this is the residual of extract → Kalman → angles → `_dense` → align. Not
-zero because the reference is resampled to 200 points while the segment is 160
-frames. **It is the noise floor: below ~30 is indistinguishable from a perfect
-match**, and every other number should be read against it.
+Swing 0 at 29.4 is an end-to-end identity test — the reference was extracted
+from it, so this is the residual of extract → Kalman → angles → `_dense` →
+align. Not zero because the reference is resampled to 200 points while the
+segment is 160 frames. **It is the noise floor: below ~30 is indistinguishable
+from a perfect match.**
 
-Both references kept. Switching is a file copy; `load_reference_document` already
-takes a path.
-
----
+Both references kept; switching is a file copy.
 
 ### Consistency, reimplemented pairwise
 
-The self-reference exposed that `consistency_score` measured the wrong thing.
-Against Roger it was 518.2 with cv 3.2%; against the self-reference the distances
-were 29.4 / 101.5 / 94.8 and cv jumped to **52.9%**. Neither described the player:
-the 3.2% was three swings sharing a common ~500 artefact that diluted their real
-differences, and the 52.9% described the fact that the reference came from swing 0.
+Against Roger the consistency score was 518.2 with cv 3.2%; against the
+self-reference, cv jumped to **52.9%**. Neither described the player: the 3.2%
+was three swings sharing a common ~500 artefact that diluted their real
+differences, and the 52.9% described the fact that the reference came from
+swing 0.
 
-README §2 defines the score as "the mean DTW distance across all swings, measuring
-stroke repeatability". **Those two halves cannot both be implemented.**
-Mean-to-reference is dominated by distance from the reference; it scores two
-mutually-identical swings badly if both differ from it, and collapses entirely when
-the reference is one of the swings being scored.
+README §2 defines the score as "the mean DTW distance across all swings,
+measuring stroke repeatability". **Those two halves cannot both be
+implemented.** Mean-to-reference is dominated by distance from the reference;
+it scores two mutually-identical swings badly if both differ from it, and
+collapses entirely when the reference is one of the swings being scored.
 
-`pairwise_distances()` computes DTW between every pair instead — independent of
-whether the reference is correct, present, or drawn from this video.
+`pairwise_distances()` computes DTW between every pair instead.
 
 ```
         0      1      2
@@ -1685,34 +903,25 @@ pairwise    n=3  mean 87.99  cv 0.0341
 to_ref      n=3  mean 75.24  cv 0.5294
 ```
 
-**3.4% is the project's first genuinely unbiased number.** Both are reported, with
-the caveat that a self-derived reference makes one swing's accuracy meaningless by
-construction.
+**3.4% is the project's first genuinely unbiased number.**
 
-Cross-check: swing 1 and 2's to_ref (101.5 / 94.8) exceed their pairwise distances
-to swing 0 (91.17 / 85.21) by a consistent ~11%, which is the 160-frame-vs-200-sample
-path-length difference. Three independent computations agreeing.
+Cross-check: swing 1 and 2's to_ref exceed their pairwise distances to swing 0
+by a consistent ~11%, which is the 160-frame-vs-200-sample path-length
+difference. Three independent computations agreeing.
 
-Stored row-wise inside each swing's existing `error_analysis` JSON column, so no
-column and no migration — design gap 6 did not bite. Capped at 12 swings, returning
-an empty matrix rather than a truncated one beyond the cap, and `None` rather than
-0.0 where a pair cannot be aligned.
-
----
+Stored row-wise inside the existing `error_analysis` JSON column, so no column
+and no migration — design gap 6 did not bite.
 
 ### Notebooks
 
 #### Kalman (Day 13) — the validation is negative
 
-There is no ground truth, so "RMSE reduced by X%" as README §9 words it cannot be
-computed. `kalman_rmse` is the mean displacement between raw and filtered — how far
-the filter MOVED the data, not how much error it REMOVED. A filter flattening
-everything to a line would score large and be worse.
+There is no ground truth, so "RMSE reduced by X%" as README §9 words it cannot
+be computed. `kalman_rmse` is the mean displacement between raw and filtered —
+**how far the filter MOVED the data, not how much error it REMOVED.** A filter
+flattening everything to a line would score large and be worse.
 
-Displacement ordering is correct: hip 1.5 < knee 5.8 < ankle 8.0 < shoulder 8.2/8.3
-< elbow 14.7 < wrist 27.5 mm, with left and right matching to 0.1 mm.
-
-The falsifiable test used a physical invariant: **a bone cannot change length**, so
+The falsifiable test used a physical invariant: a bone cannot change length, so
 all measured variation is error with a known answer of zero.
 
 | bone | CV raw | CV filtered | change |
@@ -1724,81 +933,63 @@ all measured variation is error with a known answer of zero.
 
 **All four got slightly worse. By this criterion the filter does not remove
 measurement noise.** The cause is structural: 24 independent 1-D filters with no
-inter-joint coupling and no skeleton model, so two endpoints smoothed independently
-— with slightly different gains and phase lags — make the distance between them less
-consistent.
+inter-joint coupling and no skeleton model, so two endpoints smoothed
+independently — with slightly different gains and phase lags — make the distance
+between them less consistent.
 
 What this does not show: that the filter is useless. Bone length measures the
-DIFFERENTIAL noise component; common-mode jitter cancels out of a length and was
-never visible there, and common-mode is much of what the filter removes. The
-pipeline consumes ANGLES, and task-level evidence is positive (self-alignment
-residual 29.4, pairwise cv 3.4%) — but no run has been done with filtering disabled,
-so that evidence does not isolate the filter's contribution.
-
-Follow-ups: compare |second difference| of the angle series before and after, which
-measures noise in the quantity actually consumed; and sweep
-`KALMAN_MEASUREMENT_STD_M`, which Day 8 derived from physical units but never
-calibrated against data.
+DIFFERENTIAL noise component; common-mode jitter cancels out of a length and
+was never visible there, and common-mode is much of what the filter removes.
+Task-level evidence is positive (self-alignment residual 29.4, pairwise cv
+3.4%) — but no run has been done with filtering disabled, so that evidence does
+not isolate the filter's contribution.
 
 #### DTW (Day 16) — strong positive
 
-The alignment path crosses the reference's contact sample (75) at user frame ≈ 64.
-Swing 1's segment is `[339, 498]` with peak 399, so its true contact is at relative
-frame 60. **DTW matched the two contacts to within 4 frames while having no
-knowledge of where contact is** — it sees only four angle curves, and the instant
-emerges from their shape. Stronger evidence of semantic correctness than the
-identity test, which is trivial.
+The alignment path crosses the reference's contact sample at user frame ≈ 64,
+against a true contact at relative frame 60. **DTW matched the two contacts to
+within 4 frames while having no knowledge of where contact is** — it sees only
+four angle curves. Stronger evidence of semantic correctness than the identity
+test, which is trivial. *(Day 12 reproduced this on all three swings.)*
 
-Peak deviations cluster: elbow +15.9 at step 86, shoulder +17.0 at step 85, trunk
-+4.3 at step 90 — all three upper-body joints within five steps, near where the
-reference's contact sits. **Deviation has phase structure and `max_deviation`
-reports a single global extremum that discards it.** Direct support for design
-gap 1. Elbow's deviation is bipolar (−10° early, +16° at contact), so it is a
-phase-dependent pattern rather than a constant offset.
+Peak deviations cluster: elbow +15.9 at step 86, shoulder +17.0 at step 85,
+trunk +4.3 at step 90 — all three upper-body joints within five steps.
+**Deviation has phase structure and `max_deviation` reports a single global
+extremum that discards it.** Direct support for design gap 1. Elbow's deviation
+is **bipolar** (−10° early, +16° at contact), so it is a phase-dependent pattern
+rather than a constant offset. *(This is what made Day 12's contact anchor
+necessary.)*
 
-Known-fault calibration: identity ~0, +5° elbow ~63, +20° elbow ~253, +10° all
-joints ~272. Observed 29 / 101 / 95 sits between the 5° and 20° faults, roughly a
-uniform 8° elbow error — though it is not uniform, it is a 16–17° spike at contact
-plus small deviations elsewhere. **The scale is reference-specific and must be
-recomputed when the reference changes.**
+Known-fault calibration: identity 0.00, +5° elbow 62.83, +20° elbow 253.31,
++10° all joints 271.46. **The scale is reference-specific and must be
+recomputed when the reference changes.** *(Day 12 turned this into the
+distance-to-degrees conversion used for scoring.)*
 
 #### MPC (Day 18) — the "convergence curve" is a saturation curve
 
 The rollout from ‖e₀‖ = 38.1 is a straight line with every joint pinned at ±15°:
-21% of the error removed in 20 steps, extrapolating to ~95 steps for zero. Nothing
-converges; a fixed quantity is subtracted each step. A small-error rollout
-(‖e₀‖ = 4.2) is visibly convex and removes 52% — that is the controller actually
-controlling.
+21% of the error removed in 20 steps. Nothing converges; a fixed quantity is
+subtracted each step. A small-error rollout (‖e₀‖ = 4.2) is visibly convex and
+removes 52% — that is the controller actually controlling.
 
-**The analytic prediction in the first draft was wrong.** It gave the threshold as
-the error the horizon can absorb, `N·u_max·dt = 2.50°`. The measured knee is at
-**5.86°**, a factor of 2.3 out. The solver does not drive error to zero as fast as
-the bounds allow; it minimises a weighted sum of state and control cost, so
-saturation begins where the unconstrained optimum first exceeds the bound:
-`u_max/K` with K = 2.56 fitted from the linear region.
+**The analytic prediction in the first draft was wrong.** It gave the threshold
+as `N·u_max·dt = 2.50°`. The measured knee is at **5.86°**, a factor of 2.3 out.
+The solver minimises a weighted sum of state and control cost, so saturation
+begins where the unconstrained optimum first exceeds the bound: `u_max/K` with
+K = 2.56.
 
-| | value | meaning |
-|---|---|---|
-| `N·u_max·dt` | 2.50° | above this the horizon cannot remove the error even at full effort |
-| `u_max/K` | 5.86° | above this the first action pins and the magnitude carries no information |
+**Why this hid for two sessions.** Every deviation produced while the reference
+was a placeholder, and later while it was Roger without subsequence alignment,
+was far above 5.86°. All joints pinned in every run and the cause was read as
+"the reference is wrong" — which it also was.
 
-Between them the controller reports a meaningful magnitude for a plan it cannot
-execute within its own horizon. Recorded as **design gap 9**.
-
-**Why this hid for two sessions.** Every deviation produced while the reference was
-a placeholder, and later while it was Roger without subsequence alignment, was far
-above 5.86°. All three joints pinned in every run and the cause was read as "the
-reference is wrong" — which it also was. Only after the self-reference brought
-deviations below a degree did the controller enter its linear region. Generalised:
-**a symptom fully accounted for by one known fault is not evidence that a second
-fault is absent.**
+> **A symptom fully accounted for by one known fault is not evidence that a
+> second fault is absent.**
 
 #### A second MPC finding: the output's units
 
-`B = -I·dt` makes `e_{k+1} = e_k - dt·u`, so **`u` is a rate, not an angle**. The
-pipeline publishes it straight out of the solver in degrees, and README §5's result
-structure is a plain angle target. Measured across frame rates for an unchanged 3°
-deviation:
+`B = -I·dt` makes `e_{k+1} = e_k - dt·u`, so **`u` is a rate, not an angle**,
+while the pipeline publishes it as an angle and README §5 specifies an angle.
 
 ```
 fps  30    u = 10.95 deg    u*dt = 0.365 deg
@@ -1806,112 +997,430 @@ fps  60    u =  7.68 deg    u*dt = 0.128 deg
 fps 120    u =  4.31 deg    u*dt = 0.036 deg
 ```
 
-Both columns move, in opposite directions: the published number varies 2.5x, the
-change the model actually makes varies 10x. The effective gain itself depends on dt
-(K = 3.65 / 2.56 / 1.44), because a smaller `B` means a unit of control does less
-while `R` still penalises it. **The same swing at a different camera frame rate
-produces a different recommendation.** Recorded as **design gap 10**.
-
-Day 8 solved this exact class of problem for the Kalman filter — declare an
-acceleration standard deviation, build Q from dt at runtime. MPC never received the
-same treatment. And Day 8's own note says the horizon is deliberately dimensionless
-because v1's output is a post-hoc recommendation, which contradicts `B` carrying
-`dt`. The clean resolution is `B = -I`, making `u` an angle correction directly. Not
-done: it changes every MPC number and deserves its own decision with the baseline
-recorded first.
-
-Cost weights behave correctly: at equal 3° errors, u = −7.68 / −5.98 / −4.14 for
-elbow / knee / trunk, matching Q ordering 2.0 / 1.5 / 1.0. Response is sub-linear in
-Q (ratios 1.86 / 1.44 / 1.00), so doubling a weight does not double its correction.
-
----
+**The same swing at a different camera frame rate produces a different
+recommendation.** Day 8 solved this exact class of problem for the Kalman
+filter; MPC never received the same treatment. *(Design gap 10, closed
+Day 12.)*
 
 ### Two data shapes for the same concept
-
-The Kalman notebook assumed `f["world"]` and `f["world_filtered"]` were symmetric.
-They are not:
 
 ```
 f["world"]           (33, 3) numpy array, indexed by MediaPipe landmark index
 f["world_filtered"]  dict keyed by joint name
 ```
 
-`to_angle_frames()` is the adapter for the first, and Day 8 recorded why it exists —
-`angles.py` indexes by name and the raw array triggered numpy's
-ambiguous-truth-value error. Same trap, same numpy error family, one session later.
-Two semantically parallel fields on one record use different indexing schemes with
-nothing signalling it.
+Two semantically parallel fields on one record use different indexing schemes
+with nothing signalling it. Same numpy ambiguous-truth-value trap as Day 8, one
+session later.
 
 Separately: an edit clobbered `def _solve_with_timeout(...)` while inserting a
-function above it, and `ast.parse` still passed because the orphaned body is a
-syntactically legal indented block. It surfaced at runtime as `NameError` at the
-controlling stage. **Checking that a file parses is not the same as checking that
-its symbols survive.** The error path itself behaved well — `failed / failed / 100`
-with `ERR: [controlling] NameError: ...` naming both stage and exception, which is
-Day 10's `except`-block fix working.
+function above it, and **`ast.parse` still passed because the orphaned body is a
+syntactically legal indented block.** It surfaced at runtime as `NameError`.
+**Checking that a file parses is not the same as checking that its symbols
+survive.** *(Every patch from Day 12 onward verifies symbols, not just parse.)*
 
 ---
 
+## Day 12 — Contact Anchoring, MPC Units, Scoring and Feedback
+**Status:** Complete — Phase 3 finished. `scorer.py` and `feedback.py` were the
+last empty modules; `Swing.score` has a value for the first time.
+
+### Summary
+
+The three Phase 3 notebooks were audited, and one of them contradicts its own
+output. Two MPC design gaps were closed, one of which (units) changes every
+control number in the project. The control stage stopped averaging contact away.
+Scoring and feedback were built on the only two unbiased inputs available. Four
+bugs were found in work done earlier in this same session, which is recorded
+because three of them are shapes this log has seen before.
+
+### Notebook audit
+
+All three notebooks execute cleanly (sequential execution counts, no error
+outputs, figures embedded). Three substantive problems:
+
+- **`kalman_validation.ipynb`'s conclusion contradicts its own table.** The
+  table shows all four bone CVs RISING, but the conclusion is written in the
+  conditional — "a drop means…, a rise would mean…" — and never says which
+  happened, while the first bullet asserts the filter "suppresses jitter". The
+  negative result recorded on Day 11 exists only in this log, not in the
+  notebook a reader would see.
+- **The zoom subplot is broken.** `plt.subplots(2, 1, sharex=True)` forces the
+  lower axis to the full 0–727 range, squeezing the 140–220 window into a
+  sliver. It is the only visual evidence for the notebook's first conclusion,
+  and it shows nothing.
+- **`mpc_simulation.ipynb` carries a stale number in five places.** The code
+  prints K = 2.561 and a 5.86° threshold; the prose says K ≈ 2.4 and 6.2°,
+  left over from an earlier run.
+
+`dtw_alignment.ipynb` is sound but never computes its strongest result — the
+contact-matching claim is drawn as a line and not printed as a number.
+
+*(Notebook edits are not yet applied; recorded as an outstanding task.)*
+
+### Design gap 10 closed — MPC output is an angle
+
+`B = -I·dt` became `B = -I`. `u` is now a correction in DEGREES: applying it
+changes the deviation by exactly that amount, matching README §5's `delta`
+contract, and nothing depends on fps.
+
+Removing dt also makes the horizon explicitly dimensionless, which is what
+config's own note about `MPC_HORIZON` already assumed. **Carrying dt in `B`
+contradicted that note** — the two had disagreed since Day 8 and nobody had put
+them side by side.
+
+| | old (`B = -I·dt`, 60 fps) | new (`B = -I`) |
+|---|---|---|
+| u for a 3° elbow deviation | 7.68 (rate) | 2.86 (angle) |
+| fps dependence | 10.95 / 7.68 / 4.31 at 30/60/120 | none |
+| elbow saturation threshold | **5.86°** | **27.69°** |
+| horizon covers the error | no | yes, `sum(u) = e` exactly |
+
+The measured contact deviations (12.99 / 14.94 / 11.17) all now sit inside the
+usable region, where before every one of them would have pinned.
+`SwingMPC(dt_in_dynamics=True)` reproduces the old model exactly, verified
+against Day 11's 5.86° figure, so pre-change numbers remain comparable.
+
+Cost weights still ORDER the joints correctly (elbow > shoulder > knee > trunk
+at equal error) but the magnitudes are much closer together — at an equal 3°
+error the four corrections span 2.86 to 2.75, where the old model spanned 7.68
+to 4.14. **Q is a priority signal here, not a strong magnitude scaler**, and any
+intuition formed before this change no longer holds.
+
+### Two bugs in the rate constraint
+
+- **Written as `MPC_MAX_RATE_DEG - np.abs(diffs)`.** `|du|` is
+  non-differentiable at `du = 0`, and the solver starts from `u0 = zeros` —
+  exactly that kink. SLSQP estimates the constraint Jacobian by finite
+  differences, so it was evaluated at the one point where it does not exist.
+  Rewritten as two one-sided linear conditions with a constant Jacobian.
+- **Under the old model the constraint never bound at all.** Max `|du|` reached
+  2.9 of an allowed 5.0, so it was inert for two sessions. Under `B = -I` it is
+  active and is what shapes the ramp for large deviations.
+
+Also: `result.success` was ignored. It is now reported as `solver_ok` rather
+than raising or falling back to `u = 0` — a zero fallback publishes "no
+correction needed", **a wrong-but-plausible number, which is precisely the
+failure mode this project keeps closing.**
+
+### Design gap 1, control half closed — the contact anchor
+
+`current_error` was the mean deviation over the whole aligned path (Day 10).
+The DTW notebook had already shown swing 1's elbow deviation is **bipolar**:
+−10° early, +16° at contact. Their mean is near zero, so the controller received
+~0.5° of error and published ~1.2° of correction — **not "the swing is good" but
+"the two halves cancelled".** Any phase-dependent fault, which is most real
+technique faults, is invisible to a path mean.
+
+`_contact_error()` now selects the path steps aligned to the reference's own
+`contact_index` and falls back to the path mean **while saying so** in the
+returned metadata — two different quantities must not share one field name
+silently.
+
+**The anchor lands correctly on all three swings.** True relative contact is 60
+for every swing (`peak - start`):
+
+| swing | window (user frames) | centre | error |
+|---|---|---|---|
+| 0 | [57, 64] | 60.5 | 0.5 |
+| 1 | [60, 65] | 62.5 | 2.5 |
+| 2 | [61, 65] | 63.0 | 3.0 |
+
+DTW has no knowledge of where contact is; it sees four angle curves. Day 11
+measured this on one swing at 4 frames, this reproduces it on three at ≤3.
+
+### Aggregation chosen from measured curves, not argued for
+
+The first implementation took the **median** over a ±10-sample window. That was
+wrong, and the reason is worth recording: the median is robust on a PLATEAU and
+destroys a PEAK, and the contact deviation is a peak — 5–6 steps wide.
+Swing 1's elbow read 2.63 by median against a true peak of 15.93.
+
+`probe_contact.py` swept ±2, 5, 10 and 20 samples across all three swings:
+
+- **The extremum is insensitive to window width** once the window contains the
+  peak — swing 1's elbow reads 15.93 at ±5, ±10 and ±20 alike. So for a joint
+  with a real fault, the window constant does not control the answer.
+- **It matters for joints without one.** Swing 1's knee stays inside ±3°, so the
+  extremum picks the largest noise excursion and its SIGN flips between ±5
+  (+1.69) and ±10 (−2.30). **±5 is the widest window at which every joint's sign
+  is stable.**
+
+Settled on the **signed extremum of a 3-step moving average** over ±2.5% of the
+reference's samples. Smoothing doubles as the test that the peak is real: it
+retains 82–88% of the raw extremum on all three swings, where a one-step
+artefact would drop to about a third.
+
+### Design gap 12 found and closed — DTW used four joints, MPC used three
+
+`shoulder` was the `max_deviation` joint in two of three swings (7.94 and
+17.00°) and **was not in `MPC_STATE_JOINTS`**. The joint the analysis reported
+as the worst fault was invisible to the controller. Added with Q = 1.75, between
+elbow's 2.0 and knee's 1.5.
+
+**No code changed.** `SwingMPC` builds Q from the config dict in
+`MPC_STATE_JOINTS` order, which is exactly what Day 8 bought by replacing the
+positional list.
+
+### The contact noise floor is per joint, and its mechanism is unknown
+
+The active reference is built from swing 0, so swing 0 aligned against it is an
+IDENTITY test and its deviation should be zero. It is not:
+
+```
+elbow 6.67    shoulder 6.40    knee 1.49    trunk 0.60
+```
+
+**A single scalar floor would be wrong in both directions at once** — it would
+admit elbow noise as a fault and reject genuine trunk signal. Read against the
+per-joint floors:
+
+| swing | joint | deviation | floor | ratio | |
+|---|---|---|---|---|---|
+| 1 | shoulder | 14.94 | 6.40 | 2.33 | clear |
+| 1 | elbow | 12.99 | 6.67 | 1.95 | clear |
+| 1 | trunk | 3.67 | 0.60 | **6.11** | clear |
+| 1 | knee | 1.29 | 1.49 | 0.87 | below floor |
+| 2 | elbow | 11.17 | 6.67 | 1.67 | clear |
+| 2 | shoulder | 8.37 | 6.40 | 1.31 | marginal |
+| 2 | knee | −3.56 | 1.49 | 2.39 | clear |
+| 2 | trunk | 3.30 | 0.60 | 5.50 | clear |
+
+**Raw magnitude ranks the joints in almost the reverse of their
+signal-to-noise.** Trunk reads only 3.7° but is the cleanest signal in the
+project; shoulder reads 8.37° on swing 2 and is marginal. *(This is what forced
+the two-step priority rule below.)*
+
+**A mechanism hypothesis was tested and falsified.** The floor was first
+attributed to resampling residual, then to path-discretisation error scaled by
+each joint's angular rate at contact — both predict floor ∝ rate, so the
+per-joint pattern does not discriminate between them. `probe_floor.py` tests
+whether floor/rate is a shared constant:
+
+```
+joint       deg/sample   floor  floor/rate
+elbow            3.996    6.67        1.67
+knee             0.481    1.49        3.09
+shoulder         2.996    6.40        2.14
+trunk            0.886    0.60        0.68
+floor/rate  mean 1.89   spread 0.68-3.09   cv 0.531
+```
+
+**Not supported.** Worse than a scattered constant: trunk's angular rate is
+nearly twice knee's while its floor is 40% of knee's, so **the ordering itself
+inverts** — angular rate is not the variable.
+
+**Practical consequence: the floor cannot be predicted and must be measured.**
+The procedure is to run the identity swing through the pipeline and read its
+contact deviations, which is exactly how these four numbers were obtained.
+*(Design gap 11.)*
+
+### DTW distance converts linearly to degrees
+
+Day 11's known-fault calibration was never used in code. Fitted through the
+origin:
+
+```
++5 deg elbow  -> 62.83     ratio 12.566
++20 deg elbow -> 253.31    ratio 12.665
+```
+
+The two ratios agree to 0.8%, so `DTW_DISTANCE_PER_DEGREE = 12.66` and a
+distance can be reported honestly as a number of degrees. The +10-on-all-joints
+case (271.46) predicts 253.2 if faults combine as an L2 norm — 7% out, enough to
+support that reading and not enough to rely on.
+
+This is what lets the score avoid invented units: pairwise mean 87.99 → **6.95°
+equivalent**, noise floor 29.41 → **2.32° equivalent**.
+
+**Reference-specific.** Must be re-derived whenever the reference changes.
+
+### `scorer.py`
+
+**The score measures REPEATABILITY, not correctness**, and `basis` says so on
+every result. The reference is a self-baseline, so a distance against it
+measures similarity to one of this player's own strokes. README §5's example
+label "intermediate" implies a comparison against a population that does not
+exist at n=1; the levels are now `highly repeatable / repeatable / variable /
+inconsistent`.
+
+**Per-swing typicality is structurally non-discriminating at n = 3.** With three
+swings there are three pairs, so any two swings' mean-to-others share two thirds
+of their data. Measured: 6.97 / 7.06 / 6.82° for three visibly different
+strokes. A per-swing score returning the same number for every swing is not a
+score, so typicality became the VIDEO-level basis (where pooling is the point)
+and the per-swing headline became the contact deviation, which discriminates
+(0.00 / 11.06 / 5.64).
+
+The cost is that the per-swing headline depends on the reference and is a
+tautology for the swing the reference came from — handled explicitly below.
+
+Constants are split into two kinds in config, because only one kind survives a
+change of reference unexamined: **measured** (`DTW_DISTANCE_PER_DEGREE`,
+`DTW_NOISE_FLOOR`, `CONTACT_NOISE_FLOOR_DEG`) and **presentation choice**
+(`SCORE_ZERO_AT_DEG`, `CONTACT_SIGNIFICANCE_RATIO`), each labelled as such.
+
+### `feedback.py` — the priority rule is two steps
+
+`control_output["priority"]` sorts by raw magnitude across joints whose noise
+floors differ about tenfold, so it ranks joints close to the reverse of their
+reliability, and lists joints below their own noise. **`feedback.py`
+deliberately does not reuse it.**
+
+Filter by significance FIRST, then sort by magnitude. Magnitude is still the
+sort key after filtering, because it is what a player can act on: a 15° shoulder
+difference deserves more attention than a 3.7° trunk difference even though the
+trunk measurement is cleaner.
+
+Three confidence levels reach the report — `clear`, `marginal`, `saturated` —
+and the wording differs for each. All phrasing says "unlike your own baseline",
+never "wrong": the same numbers under a professional reference would license
+"incorrect", and these do not.
+
+### Feedback and summary are derived, not stored
+
+`Swing.feedback` and `Task.summary` were initially written as new columns. That
+would have required deleting the database (design gap 6) — and `models.py`
+already records the right answer for `consistency_detail()`:
+
+> a pure function of values the swings already own, so a column would be a
+> second copy that can fall out of step with the first — and adding one would
+> need a migration that create_all cannot perform.
+
+Feedback is exactly that. Moved to `Swing.feedback_detail()` and
+`Task.summary_detail()`, computed in `to_dict()` / `to_result_dict()`. **Zero
+migration, no database delete.** Only `score` is stored, because `score_total`
+and `score_level` are denormalised columns that already exist.
+
+Import direction stays clean: `models → feedback → scorer → config`, no cycle.
+
+### Four bugs in this session's own work
+
+Recorded because three are shapes this log has already seen.
+
+1. **The baseline swing recommended a correction to itself.** Swing 0's knee
+   landed at ratio 1.0024 — above the floor only because the floor is stored
+   rounded to two decimals — and was classified `marginal`, producing "Possibly
+   bend the knee more by about 1 deg" on the reference stroke. The real fault
+   was not rounding: **`is_reference_swing` was computed and used only to write
+   a caveat, never to suppress output.** A correct value computed and not
+   connected to where it matters — the same shape as Day 8's `main.py`
+   redeclaring config constants. Fixed by forcing every joint on the baseline
+   swing to `noise`, which is true by construction.
+2. **`rollout_demo()` hardcoded `{"elbow", "knee", "trunk"}`** and raised
+   `KeyError` the moment shoulder joined the state vector — reintroducing
+   exactly the desynchronisation Day 8's keyed dict was meant to rule out. The
+   CLI had one flag per joint for the same reason; both now build from
+   `MPC_STATE_JOINTS`.
+3. **`feedback.py`'s CLI read `result["perception_meta"]`**, which
+   `to_result_dict` nests inside `video_meta`. Nothing failed; one line silently
+   vanished, so the CLI showed less than the frontend would. Day 11's
+   `load_reference()` bug in miniature.
+4. **`git checkout -- backend/config.py` run from inside `backend/`** failed
+   with `pathspec did not match`. Harmless only because it failed — from the
+   repository root it would have discarded the session's work. Day 7 recorded
+   this exact rule.
+
+### Verification
+
+`IMG_7718.mov`, full pipeline, after all changes:
+
+```
+OVERALL   63/100   repeatable
+  pairwise mean 87.99 -> 6.95 deg equivalent (floor 2.32 deg)
+
+swing 0   100/100  highly repeatable  [BASELINE]   0 targets
+swing 1    26/100  variable                        3 targets
+swing 2    62/100  repeatable                      4 targets
+```
+
+**Regression clean across three rounds of changes.** `dtw_distance` 29.41 /
+101.50 / 94.80, pairwise 91.17 / 85.21 / 87.59, cv 0.0341 — bit-identical to
+Day 11 throughout. The alignment layer was never touched, and it shows.
+
+`score_total` went from `[None, None, None]` to `[100, 26, 62]`;
+`to_result_dict()` gained `summary` and per-swing `feedback` with all three
+layers; a perception-only run returns `{}` for both rather than raising.
+
 ### Milestone status
 
-**README §7 Phase 3 milestones are MET.** Day 13 (Kalman notebook, includes a
-negative result), Day 16 (DTW notebook), Day 18 (MPC notebook, includes two
-limitations).
+**Phase 3 is complete.** All four pipeline stages plus scoring and feedback run
+end to end on real tennis footage. `Swing.score` is populated for the first time
+since the project began.
 
-**Blocker 2 is downgraded, not closed.** The placeholder is gone and both
-references are real footage, but the active reference is a self-baseline making no
-claim about correct technique, and the correctness reference is unusable until
-pose-matched trimming exists. Suggested README §10 wording:
+Not covered: overlay rendering (README §3.5) has not been started, the frontend
+does not exist, and blocker 2 (the reference is a self-baseline) is unchanged.
 
-> v1 ships two references. `forehand_self.json` (IMG_7718 swing 0) is a
-> self-baseline: it validates the pipeline end to end and measures repeatability,
-> and makes no claim about correct technique. `forehand_roger.json` is derived from
-> professional footage and is the correctness reference, but the user's segment
-> carries neutral padding the reference does not, so it needs subsequence alignment
-> before its deviations mean anything.
+---
 
-Unchanged: `scorer.py` / `feedback.py` untouched, `Swing.score` still `{}`.
+# Live lists
 
-### Design gaps
+*These supersede any copy inside a day entry.*
 
-1. **Gate has no notion of phase.** Open since Day 8. The DTW notebook adds
-   evidence: peak deviations cluster within five path steps of contact, and
-   `max_deviation` discards that structure.
-3. **`PHASE3_GATE` / `gate_for_phase3` superseded and still uncalled.**
-5. **`config.DATABASE_URL` and `database.py` disagree.** The `load_reference()` bug
-   this session is the same shape.
-6. **`create_all` does not migrate.** Both this session's schema additions went into
-   existing JSON columns specifically to avoid it. Alembic still required before
-   Phase 6.
-7. **`dedup_frames.py` and `check_clip.py` use different duplicate criteria.** dedup
-   should reuse check_clip's predicate.
-8. **Phantom speed peaks from high-visibility unstable coordinates and from uneven
-   time sampling.** Neither visible to visibility gating. A bone-length jump
-   criterion would catch the first; `kept_frame_indices` fixes the second.
-9. **MPC magnitude is meaningless above ~5.86° of deviation.** Measured.
-10. **MPC output units do not match the report contract, and the magnitude depends
-    on frame rate.** `u` is a rate; the report publishes an angle.
+## Design gaps
 
-(2 and 4 closed on Days 9 and 10.)
+| # | Gap | Status |
+|---|---|---|
+| 1 | **Gate has no notion of phase.** Occlusion during follow-through and during contact are treated identically. | **Half closed Day 12** — the CONTROL stage is now anchored at contact; the GATE itself is still phase-blind. Sketched constants: `GATE_CONTACT_WINDOW_SECONDS = 0.25`, `GATE_MAX_CONTIGUOUS_GAP_OUTSIDE_SECONDS = 0.50` |
+| 2 | Speed signal did not gate on visibility | Closed Day 9 |
+| 3 | `PHASE3_GATE` / `gate_for_phase3` in `angles.py` superseded by config constants and no longer called | Open — delete or redirect; two sources for one threshold will drift |
+| 4 | `trunk` defined as three near-collinear points | Closed Day 10 |
+| 5 | `config.DATABASE_URL` and `database.py` disagree about the database path | Open — Day 7 and Day 8 each reasoned about it and each got it wrong, in opposite directions |
+| 6 | `create_all` does not migrate | Open — dodged three times now (Day 11, Day 12 twice) by putting additions into existing JSON columns or deriving at read time. **Alembic required before the Phase 6 deploy** |
+| 7 | `dedup_frames.py` and `check_clip.py` use different duplicate criteria | Open — dedup should reuse check_clip's predicate |
+| 8 | Phantom speed peaks from high-visibility unstable coordinates and from uneven time sampling | Open — a bone-length jump criterion catches the first; `kept_frame_indices` fixes the second |
+| 9 | MPC magnitude meaningless above the saturation threshold | Open but far less binding: **remeasured 5.86° → 27.69°** on Day 12, and every observed deviation now sits inside the usable region. `solve_plan()` reports `saturated` per joint |
+| 10 | MPC output units did not match the report contract; magnitude depended on frame rate | **Closed Day 12** — `B = -I` |
+| 11 | **Contact noise floor cannot be predicted.** Per joint, varies ~10x, and the angular-rate mechanism was falsified (floor/rate cv 0.531, ordering inverts). Must be re-measured per reference by running the identity swing | Open — `measure_floor.py` would make this one command instead of a manual procedure |
+| 12 | DTW aligned on four joints while MPC consumed three; `shoulder` was the worst-deviating joint and invisible to the controller | **Closed Day 12** |
+| 13 | `GATE_REQUIRED_JOINTS` omits `trunk`, which now enters both DTW and the MPC state vector | Open — moot on IMG_7718 (all four joints 1.000 usable), but ungated data could reach the state vector on other footage |
 
-### Blockers
+## Blockers
 
-2. **Reference is a self-baseline.** Downgraded from "no real reference". A
-   professional reference exists and is qualified but needs pose-matched trimming.
-3. **Segmentation parameters validated on few clips.** Unchanged.
+2. **Reference is a self-baseline.** A professional reference exists and is
+   qualified but needs pose-matched trimming before its deviations mean
+   anything. Everything downstream measures repeatability, not correctness.
+3. **Segmentation parameters validated on few clips** — two, same person and
+   setup. Robustness across distance, camera angle and swing speed unverified.
 
-### Next
+## README corrections outstanding
 
-- Pose-matched trimming, validated in a standalone probe on IMG_7718's three
-  segments before touching `pipeline.py` — the module-first order used on Day 10.
-- Persist the trimmed window and draw it in the overlay.
-- Decide design gap 10 before quoting any MPC number anywhere.
-- `scorer.py` / `feedback.py`. Pairwise cv is the first input that is both real and
-  unbiased, so a score is finally defensible.
-- Second-difference test for the Kalman filter, and a `KALMAN_MEASUREMENT_STD_M`
-  sweep. The current validation is negative and unresolved.
+- §2 — the consistency score's two halves ("mean DTW distance" and "measuring
+  repeatability") cannot both be implemented; pairwise is what was built
+- §3.1 — filter count 12 → 24 (18 was itself already stale)
+- §3.2 — code sample still shows the hand-written peak loop and frame-count
+  parameters
+- §3.3 — DTW sample code calls `dtw_ndim.best_path(paths)`, which does not
+  exist in `dtaidistance==2.4.0`; correct call is `dtw.best_path(paths)`
+- §3.3 — the constraint numbers cannot be validated against the current
+  reference (trunk fails by half); may be placeholders
+- §3.4 — MPC sample declares a rate constraint it never implements; and `B`
+  should be `-I`, not `-I·dt`, or the published correction is a rate
+- §3.4 — "current_error at CURRENT FRAME" is now implemented as the
+  contact-anchored window, not a single frame
+- §4 — directory listing omits `config.py`, `database.py`, `schemas.py`,
+  `pipeline.py`, `angles.py`, `diagnose.py`, `check_gate.py`, `check_clip.py`,
+  `overlay_debug.py`, `bone_cv.py`, `kalman_filter.py`, `mpc_controller.py`,
+  `trajectory_aligner.py`, `scorer.py`, `feedback.py`, and the Day 11–12 probes
+- §5 — result JSON says `status_estimation`; `schemas.py` uses
+  `state_estimation`. Must match or the frontend binds the wrong field
+- §5 — result structure needs `summary`, per-swing `feedback`, and the new
+  `mpc_targets` fields (`saturated`, `noise_floor`, `above_noise_floor`)
+- §5 — `"level": "intermediate"` implies a population comparison that does not
+  exist; levels are repeatability bands
+- §8 — dependency list is missing `pydantic`
+- §9 — "RMSE reduced by X%" cannot be computed: there is no ground truth, and
+  `kalman_rmse` is displacement, not error
+- §10 — v1 ships two references; suggested wording:
 
-### Reference and baseline record
+  > `forehand_self.json` (IMG_7718 swing 0) is a self-baseline: it validates the
+  > pipeline end to end and measures repeatability, and makes no claim about
+  > correct technique. `forehand_roger.json` is derived from professional
+  > footage and is the correctness reference, but the user's segment carries
+  > neutral padding the reference does not, so it needs subsequence alignment
+  > before its deviations mean anything.
+
+## Reference and baseline record
 
 ```
 active      img7718-s0_20260821_f94-253_c154_n200_0fa37a95
@@ -1919,14 +1428,78 @@ active      img7718-s0_20260821_f94-253_c154_n200_0fa37a95
 
 archived    Roger-dedup_20260821_f65-172_c132_n200_bdedb62b
             Roger_dedup.mp4 frames [65,172], contact 132, 200 samples
-            (Federer practice, screen recording 113737, dedup threshold 0.30)
+            (Federer practice, screen recording, dedup threshold 0.30)
 
 IMG_7718 against the active reference:
   to_reference   29.41 / 101.50 / 94.80      mean 75.24   cv 0.5294
   pairwise       91.17 / 85.21 / 87.59       mean 87.99   cv 0.0341
-  noise floor    ~29 (self-alignment residual)
-  scale          +5 deg elbow ~63,  +20 deg elbow ~253,  +10 deg all ~272
+  whole-swing noise floor    29.41  (2.32 deg equivalent)
+  distance per degree        12.66  (fitted through the origin, 0.8% residual)
+  known-fault scale          +5 deg elbow 62.83, +20 deg elbow 253.31,
+                             +10 deg all joints 271.46
 
-IMG_7718 against the archived reference (endpoint artefact, ~90% of the value):
-  to_reference   536.56 / 514.29 / 503.67
+Contact-window noise floor, per joint (identity swing, smoothed extremum):
+  elbow 6.67    shoulder 6.40    knee 1.49    trunk 0.60
+
+MPC saturation thresholds at current weights/bounds:
+  angle model (B = -I)    elbow 27.69  shoulder 27.72  knee 27.76  trunk 27.88
+  rate model  (B = -I*dt) elbow  5.86  shoulder  6.58  knee  7.53  trunk 10.87
+
+Scores (IMG_7718, active reference):
+  video    63/100  repeatable
+  swings   100 [BASELINE] / 26 / 62
 ```
+
+## Recurring lessons
+
+- **100% detection does not mean 100% usable frames.** MediaPipe returns
+  inferred coordinates with a low visibility score rather than reporting a miss.
+  Surfaced Day 6, again Day 8 (occlusion), again Day 11 (unstable landmarks at
+  visibility 1.000, which visibility gating cannot catch at all).
+- **Confidence and correctness are independent.** Day 7, frame 77: all
+  visibilities ≥ 0.993, 2D and 3D elbow angles differ by 114.1°.
+- **Tuning parameters before validating data quality means tuning against
+  noise.** Day 8's peak anomaly; Day 11's dedup threshold.
+- **A symptom fully accounted for by one known fault is not evidence that a
+  second fault is absent.** Day 11's MPC saturation hid behind a wrong
+  reference for two sessions.
+- **Dropping a key from a dict is not an error.** `load_reference()` (Day 11),
+  `feedback.py`'s CLI (Day 12). Nothing fails; the information simply never
+  arrives.
+- **A correct value computed and not connected to where it matters is a bug.**
+  `main.py` redeclaring config constants (Day 8); `is_reference_swing` used only
+  for a caveat (Day 12).
+- **Two modules holding different beliefs with nothing forcing agreement.**
+  Progress tables (Day 8), database path (design gap 5), `load_reference` (Day
+  11), constants declared in both config and pipeline (Day 12).
+- **Never invent data.** Long gaps are not interpolated (Day 6); `_dense` drops
+  a frame from every joint rather than filling one (Day 10); a non-converged
+  solve is flagged, not replaced with `u = 0` (Day 12).
+- **Checking that a file parses is not checking that its symbols survive.**
+  Day 11's clobbered function passed `ast.parse`.
+- **Always read the file, not the log.** Day 10's trunk key did not exist where
+  Days 6–7 implied it did.
+- **Repository-level commands belong at the repository root.** Day 7, Day 12.
+
+## Next
+
+- **Overlay rendering** (README §3.5) — not started. `anchor.peak_by_joint`
+  persists each joint's deviation peak as a user frame offset, so drawing it is
+  also how a mis-anchored contact window becomes visible; Day 11 noted a
+  mis-trim is only detectable by eye. Two decisions to settle first: colour by
+  deviation from the baseline (reusing `clear` / `marginal` / `noise`) rather
+  than by absolute angle bands that the reference itself fails; and export
+  per-swing clips rather than the whole take, 74% of whose frames belong to no
+  swing.
+- **Frontend** (Phase 4) — the field contract is now fixed: `summary.score`,
+  `summary.lines[]`, per-swing `score.total` / `.level` / `.is_reference_swing`
+  / `.caveats[]`, and `feedback.{state,error,control}` each with `lines[]`.
+  `control.targets[].confidence` has three values and should not render
+  identically.
+- **Notebook fixes** — the Kalman conclusion, the broken zoom, the stale 6.2°.
+- **Before deploy** — design gap 5, Alembic (gap 6), and wiring `check_clip` /
+  `check_gate` into `/api/upload` so a bad upload fails with a reason instead of
+  producing confident garbage.
+- **Deferred** — `measure_floor.py` (gap 11); pose-matched trimming (blocker 2);
+  a filtering-disabled ablation run, which is the only way to isolate the Kalman
+  filter's contribution to the task-level numbers.

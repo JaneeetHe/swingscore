@@ -310,6 +310,25 @@ class SwingMPC:
 # --------------------------------------------------------------------------
 
 
+# Roughly the scale of a real contact-phase deviation, measured on IMG_7718
+# swing 1 against the self-reference. Only used to give the CLI something to
+# run; a joint in MPC_STATE_JOINTS but absent here falls back to
+# _DEMO_FALLBACK_DEG rather than raising, so adding a joint to the state vector
+# never breaks the demo.
+_DEMO_ERROR_DEG = {
+    "elbow": 13.0,
+    "shoulder": 15.0,
+    "knee": -3.5,
+    "trunk": 3.5,
+}
+_DEMO_FALLBACK_DEG = 5.0
+
+
+def default_demo_error(joints: Tuple[str, ...] = MPC_STATE_JOINTS) -> Dict[str, float]:
+    """A plausible starting deviation for whatever the state vector currently is."""
+    return {j: _DEMO_ERROR_DEG.get(j, _DEMO_FALLBACK_DEG) for j in joints}
+
+
 def rollout_demo(
     initial_error: Optional[Dict[str, float]] = None,
     steps: int = 20,
@@ -324,10 +343,18 @@ def rollout_demo(
     """
     mpc = SwingMPC(dt=dt, dt_in_dynamics=dt_in_dynamics)
     if initial_error is None:
-        # Roughly the scale of a real contact-phase deviation: the DTW
-        # notebook measured elbow +15.9, shoulder +17.0, trunk +4.3 on
-        # IMG_7718 swing 1 against the self-reference.
-        initial_error = {"elbow": 16.0, "knee": -8.0, "trunk": 4.0}
+        initial_error = default_demo_error(mpc.joints)
+
+    # Built from mpc.joints, never from a hardcoded joint list: a literal
+    # {"elbow", "knee", "trunk"} here is exactly the desynchronisation that
+    # keying MPC_Q_WEIGHTS by name was meant to rule out, and it raised a bare
+    # KeyError deep in a list comprehension the first time a joint was added.
+    missing = [j for j in mpc.joints if j not in initial_error]
+    if missing:
+        raise KeyError(
+            f"initial_error is missing {missing}; MPC_STATE_JOINTS is "
+            f"{list(mpc.joints)}"
+        )
 
     B = mpc._default_B(dt)
     e = np.array([initial_error[j] for j in mpc.joints])
@@ -404,9 +431,16 @@ if __name__ == "__main__":
     import argparse
 
     ap = argparse.ArgumentParser(description="SwingMPC standalone check")
-    ap.add_argument("--elbow", type=float, default=16.0)
-    ap.add_argument("--knee", type=float, default=-8.0)
-    ap.add_argument("--trunk", type=float, default=4.0)
+    # One repeatable --error rather than a flag per joint: a flag per joint has
+    # to be edited every time MPC_STATE_JOINTS changes, and forgetting to is
+    # what broke this CLI when shoulder was added.
+    ap.add_argument(
+        "--error",
+        action="append",
+        metavar="JOINT=DEG",
+        help="starting deviation for one joint, e.g. --error elbow=13 "
+             "(repeatable; unspecified joints use the built-in demo values)",
+    )
     ap.add_argument("--steps", type=int, default=20)
     ap.add_argument("--fps", type=float, default=60.0)
     ap.add_argument(
@@ -417,7 +451,15 @@ if __name__ == "__main__":
     args = ap.parse_args()
 
     dt = 1.0 / args.fps
-    initial = {"elbow": args.elbow, "knee": args.knee, "trunk": args.trunk}
+    initial = default_demo_error(MPC_STATE_JOINTS)
+    for item in args.error or []:
+        if "=" not in item:
+            ap.error(f"--error expects JOINT=DEG, got {item!r}")
+        joint, _, value = item.partition("=")
+        joint = joint.strip()
+        if joint not in initial:
+            ap.error(f"{joint!r} is not in MPC_STATE_JOINTS {list(MPC_STATE_JOINTS)}")
+        initial[joint] = float(value)
 
     mpc = SwingMPC(dt=dt, dt_in_dynamics=args.rate_model)
     print(f"model        : {'rate (B=-I*dt)' if args.rate_model else 'angle (B=-I)'}")

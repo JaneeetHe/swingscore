@@ -1,17 +1,36 @@
 """Inspect the control fields run_check.py does not print.
 
 Shows the contact anchor, where each joint's deviation extremum landed, and
-the model's own rollout. Read every deviation against the noise floor printed
-at the end: the active reference is built from swing 0 of this clip, so swing
-0's contact deviation is an identity residual, not a fault.
+whether that deviation clears the joint's measured noise floor.
+
+The floor matters more than it looks. The active reference is built from
+swing 0 of this clip, so swing 0's contact deviation is an identity residual
+rather than a fault — and it is NOT uniform across joints, because the
+residual scales with how fast each angle is moving at contact. Elbow and
+shoulder carry a floor an order of magnitude above trunk's, so raw magnitudes
+rank the joints in almost the opposite order to their signal-to-noise.
 """
 import json
 import sys
 
+try:
+    from config import CONTACT_NOISE_FLOOR_DEFAULT_DEG, CONTACT_NOISE_FLOOR_DEG
+except ImportError:  # run from outside backend/
+    CONTACT_NOISE_FLOOR_DEG, CONTACT_NOISE_FLOOR_DEFAULT_DEG = {}, 6.67
+
+
+def floor_for(joint, target):
+    """Prefer the value the pipeline stamped in; fall back to config."""
+    if target.get("noise_floor") is not None:
+        return float(target["noise_floor"])
+    if isinstance(CONTACT_NOISE_FLOOR_DEG, dict):
+        return float(CONTACT_NOISE_FLOOR_DEG.get(
+            joint, CONTACT_NOISE_FLOOR_DEFAULT_DEG))
+    return float(CONTACT_NOISE_FLOOR_DEG)
+
+
 result = json.load(open(sys.argv[1] if len(sys.argv) > 1 else "result.json",
                         encoding="utf-8"))
-
-floor = {}
 
 for swing in result["swings"]:
     control = swing.get("control_output") or {}
@@ -33,32 +52,38 @@ for swing in result["swings"]:
         print(f"  user frames {window}  centre {centre:.1f}  "
               f"true relative contact {true_contact}  "
               f"(off by {abs(centre - true_contact):.1f})")
-        print(f"  aggregation: {anchor.get('aggregation')}")
 
     peaks = anchor.get("peak_by_joint") or {}
+    print(f"  {'joint':<10}{'dev':>8}{'corr':>8}{'floor':>8}{'ratio':>8}"
+          f"   verdict")
     for joint, target in (control.get("mpc_targets") or {}).items():
+        deviation = target["current_deviation"]
+        floor = floor_for(joint, target)
+        ratio = abs(deviation) / floor if floor else float("inf")
+
+        if target.get("saturated"):
+            verdict = "SATURATED - direction only"
+        elif ratio <= 1.0:
+            verdict = "below floor - not reportable"
+        elif ratio < 1.5:
+            verdict = "marginal - within 1.5x of noise"
+        else:
+            verdict = "clear of noise"
+
         peak = peaks.get(joint) or {}
-        flag = "  <- SATURATED, direction only" if target["saturated"] else ""
         where = ""
         if peak:
-            where = (f"   peak at ref sample {peak['reference_sample']}"
-                     f", user frame {peak['user_frame_offset']}"
-                     f", raw {peak['raw']:.1f}")
-        print(f"  {joint:<9} deviation {target['current_deviation']:7.2f}"
-              f"   correction {target['recommended_correction']:7.2f}"
-              f"{flag}{where}")
-        if index == 0:
-            floor[joint] = abs(target["current_deviation"])
+            where = f"  [ref {peak['reference_sample']}, raw {peak['raw']:.1f}]"
+        print(f"  {joint:<10}{deviation:>8.2f}"
+              f"{target['recommended_correction']:>8.2f}"
+              f"{floor:>8.2f}{ratio:>8.2f}   {verdict}{where}")
 
     norms = (control.get("predicted_improvement") or {}).get("norm") or []
     if norms:
         head = " -> ".join(f"{v:.2f}" for v in norms[:4])
         print(f"  predicted |e|  {head} -> ... -> {norms[-1]:.3f}")
 
-if floor:
-    print("\n" + "=" * 68)
-    print("NOISE FLOOR (swing 0 against a reference built from swing 0)")
-    print("  " + "   ".join(f"{j} {v:.1f}" for j, v in floor.items()))
-    print("  A deviation below its joint's floor is resampling residual, not a")
-    print("  fault. Only values well clear of it should reach the report.")
-    print("=" * 68)
+print("\n" + "=" * 72)
+print("Swing 0 built the reference, so its row IS the floor and every ratio")
+print("there is 1.00 by construction. Read the other swings against it.")
+print("=" * 72)

@@ -31,7 +31,12 @@ import traceback
 from typing import Optional
 import numpy as np
 import concurrent.futures
-from config import CONTACT_SMOOTHING_STEPS, CONTACT_WINDOW_FRACTION
+from config import (
+    CONTACT_NOISE_FLOOR_DEFAULT_DEG,
+    CONTACT_NOISE_FLOOR_DEG,
+    CONTACT_SMOOTHING_STEPS,
+    CONTACT_WINDOW_FRACTION,
+)
 from database import SessionLocal
 from models import (
     PERCEIVE_PROGRESS_END,
@@ -437,6 +442,14 @@ def _contact_error(error, joints):
     }
 
 
+def _floor_for(joint: str) -> float:
+    """Measured identity residual for a joint, or the conservative default."""
+    if isinstance(CONTACT_NOISE_FLOOR_DEG, dict):
+        return float(CONTACT_NOISE_FLOOR_DEG.get(
+            joint, CONTACT_NOISE_FLOOR_DEFAULT_DEG))
+    return float(CONTACT_NOISE_FLOOR_DEG)
+
+
 def _stage_controlling(error_analyses, fps, side="right"):
     """
     MPC correction target generation, one solve per swing.
@@ -488,6 +501,15 @@ def _stage_controlling(error_analyses, fps, side="right"):
                     # its SIGN is informative (design gap 9). The report must
                     # present direction only for these.
                     "saturated": plan["saturated"][joint],
+                    # The identity-swing residual for this joint. Carried into
+                    # the result rather than applied as a filter here: the
+                    # report needs to distinguish "no fault" from "a fault too
+                    # small to distinguish from noise", and a value silently
+                    # zeroed at this layer cannot say which it was.
+                    "noise_floor": _floor_for(joint),
+                    "above_noise_floor": bool(
+                        abs(current_error[joint]) > _floor_for(joint)
+                    ),
                 }
                 for joint in mpc.joints
             },
@@ -579,6 +601,52 @@ def _write_perception(db, task: Task, meta, segments, peaks, frames) -> None:
     db.commit()
 
 
+def _write_scores(db, task: Task, swings) -> None:
+    """
+    Composite score for every swing.
+
+    Only the SCORE is written. The three-layer feedback and the video summary
+    are pure functions of the score and the JSON blobs the swings already own,
+    so they are derived at read time in models.py rather than stored — the same
+    reasoning models.consistency_detail() records for itself. A stored copy of
+    a derived value is a second version that can fall out of step with the
+    first, and it would need a column that create_all cannot add to an existing
+    database (DEVLOG design gap 6).
+
+    sync_denormalised_fields is called again here: the assemble loop already
+    ran it, but score_total and score_level are mirrored out of `score`, which
+    did not exist yet at that point.
+
+    The baseline swing is identified by parsing the window out of reference_id
+    and matching it against the swing's own frame range. When the reference was
+    built from one of these swings, that swing's deviation is an identity
+    residual and a score for it is a tautology. A failed parse returns None and
+    the swing is simply not flagged — the safe direction, since a wrong
+    baseline flag would suppress a real result.
+    """
+    import scorer
+
+    for swing in swings:
+        error_analysis = swing.error_analysis or {}
+        window = scorer.reference_swing_window(error_analysis.get("reference_id"))
+        is_reference = (
+            window is not None
+            and window[0] == swing.start_frame
+            and window[1] == swing.end_frame
+        )
+        score = scorer.score_swing(
+            swing.swing_index,
+            error_analysis,
+            swing.control_output,
+            is_reference_swing=is_reference,
+        )
+        score["swing_index"] = swing.swing_index
+        swing.score = score
+        swing.sync_denormalised_fields()
+
+    db.commit()
+
+
 # --------------------------------------------------------------------------
 # Entry point
 # --------------------------------------------------------------------------
@@ -664,6 +732,14 @@ def run_pipeline(task_id: str, stop_after: Optional[str] = None):
         # Swing.dtw_distance from the error_analysis blob, and this reads that
         # column rather than reaching back into the JSON.
         task.consistency_score = _consistency_score(swings)
+
+        # --- Scoring and feedback ------------------------------------------
+        # Not a pipeline STAGE: no perception, no solving, nothing that can be
+        # slow or fail on the data. Adding a stage would mean touching
+        # models.STAGE_PROGRESS and the frontend progress page for a step that
+        # takes microseconds, and Day 8 already had to fix two progress tables
+        # disagreeing with each other.
+        _write_scores(db, task, swings)
 
         _enter(db, task, TaskStage.DONE)
 

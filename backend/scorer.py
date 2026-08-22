@@ -1,0 +1,400 @@
+"""
+Composite scoring.
+
+WHAT THIS SCORES, AND WHAT IT DOES NOT
+---------------------------------------
+The active reference is a SELF-BASELINE — swing 0 of the same clip. Every
+distance computed against it therefore measures similarity to one of this
+player's own strokes, not correctness of technique. README section 5's worked
+example labels a swing "intermediate", which implies a comparison against a
+population of players this project does not have and cannot get from n=1.
+
+So the score here is a REPEATABILITY score, and `basis` says so on every
+result. It answers "how alike are these strokes, and how far is this one from
+the others", which is exactly what the pairwise matrix measures and exactly
+what survives the reference being self-derived. A correctness score needs a
+professional reference plus subsequence alignment (DEVLOG blocker 2), and
+should not be faked in the meantime by relabelling this one.
+
+DEGREES, NOT ARBITRARY UNITS
+-----------------------------
+A bare DTW distance means nothing on its own, so every distance is converted
+to a degree-equivalent through config.DTW_DISTANCE_PER_DEGREE, which was
+measured by injecting faults of known size (see the config note). The 0-100
+number is derived from the degree-equivalent, not the other way round, and
+both are returned — the degrees are the measurement and the 0-100 is the
+presentation.
+
+TWO FLOORS, DELIBERATELY NOT MERGED
+------------------------------------
+config.DTW_NOISE_FLOOR (29.41) is the floor for a WHOLE-SWING distance.
+config.CONTACT_NOISE_FLOOR_DEG is per joint, inside the contact window only.
+They are different measurements of different things and a value below either
+one is not evidence of anything.
+"""
+
+from typing import Dict, List, Optional
+
+import numpy as np
+
+from config import (
+    CONTACT_NOISE_FLOOR_DEFAULT_DEG,
+    CONTACT_NOISE_FLOOR_DEG,
+    CONTACT_SIGNIFICANCE_RATIO,
+    DTW_DISTANCE_PER_DEGREE,
+    DTW_NOISE_FLOOR,
+    REPEATABILITY_LEVELS,
+    SCORE_ZERO_AT_DEG,
+)
+
+
+# --------------------------------------------------------------------------
+# Conversions
+# --------------------------------------------------------------------------
+
+
+def degrees_from_distance(distance: Optional[float]) -> Optional[float]:
+    """DTW distance -> equivalent uniform joint offset, in degrees."""
+    if distance is None or DTW_DISTANCE_PER_DEGREE <= 0:
+        return None
+    return float(distance) / float(DTW_DISTANCE_PER_DEGREE)
+
+
+def score_from_degrees(
+    degrees: Optional[float], floor_deg: Optional[float] = None
+) -> Optional[int]:
+    """
+    Degree-equivalent -> 0-100. Linear from floor_deg to SCORE_ZERO_AT_DEG.
+
+    floor_deg defaults to the whole-swing DTW floor, which is right for a
+    distance. Pass 0.0 for a quantity that already has its floor subtracted,
+    such as the contact excess — subtracting it twice would let a real fault
+    score as clean.
+
+    Starting the ramp at the floor rather than at zero matters for distances:
+    without it the best achievable score is capped below 100 by a measurement
+    artefact, and the cap moves whenever the reference is rebuilt.
+    """
+    if degrees is None:
+        return None
+    floor = (
+        floor_deg if floor_deg is not None
+        else (degrees_from_distance(DTW_NOISE_FLOOR) or 0.0)
+    )
+    if SCORE_ZERO_AT_DEG <= floor:
+        return None
+    fraction = (float(degrees) - floor) / (SCORE_ZERO_AT_DEG - floor)
+    return int(round(100 * (1.0 - min(max(fraction, 0.0), 1.0))))
+
+
+def reference_swing_window(reference_id: Optional[str]):
+    """
+    Recover (start, end) from a reference_id, or None if it cannot be read.
+
+    Ids look like `img7718-s0_20260821_f94-253_c154_n200_0fa37a95`, so the
+    window the reference was cut from is recoverable and a swing at those exact
+    frames is the identity case. Parsing a string is fragile, so every failure
+    path returns None and the caller falls back to saying nothing rather than
+    to guessing — a wrong identity flag is worse than a missing one, because it
+    would suppress a real result.
+    """
+    if not reference_id:
+        return None
+    for part in str(reference_id).split("_"):
+        if not part.startswith("f") or "-" not in part:
+            continue
+        head, _, tail = part[1:].partition("-")
+        if head.isdigit() and tail.isdigit():
+            return int(head), int(tail)
+    return None
+
+
+def level_for_degrees(degrees: Optional[float]) -> Optional[str]:
+    """Repeatability band. Named for what is measured — never a skill level."""
+    if degrees is None:
+        return None
+    for threshold, name in REPEATABILITY_LEVELS:
+        if degrees < threshold:
+            return name
+    return REPEATABILITY_LEVELS[-1][1]
+
+
+def noise_floor_for(joint: str) -> float:
+    """Measured identity residual for one joint at contact, in degrees."""
+    if isinstance(CONTACT_NOISE_FLOOR_DEG, dict):
+        return float(
+            CONTACT_NOISE_FLOOR_DEG.get(joint, CONTACT_NOISE_FLOOR_DEFAULT_DEG)
+        )
+    return float(CONTACT_NOISE_FLOOR_DEG)
+
+
+# --------------------------------------------------------------------------
+# Per swing
+# --------------------------------------------------------------------------
+
+
+def classify_joint(joint: str, target: Dict) -> Dict:
+    """
+    Decide whether one joint's contact deviation is reportable.
+
+    Three outcomes, deliberately not two:
+
+      clear     — comfortably above its own noise floor, report the magnitude
+      marginal  — above the floor but inside CONTACT_SIGNIFICANCE_RATIO of it,
+                  report it as a possibility rather than a fault
+      noise     — at or below the floor, say nothing
+
+    A saturated action overrides all three: the magnitude is pinned at the
+    bound and only the sign carries information (DEVLOG design gap 9).
+    """
+    deviation = float(target.get("current_deviation") or 0.0)
+    floor = target.get("noise_floor")
+    floor = float(floor) if floor is not None else noise_floor_for(joint)
+    ratio = abs(deviation) / floor if floor > 0 else float("inf")
+
+    if target.get("saturated"):
+        verdict = "saturated"
+    elif ratio <= 1.0:
+        verdict = "noise"
+    elif ratio < CONTACT_SIGNIFICANCE_RATIO:
+        verdict = "marginal"
+    else:
+        verdict = "clear"
+
+    return {
+        "joint": joint,
+        "deviation_deg": deviation,
+        "correction_deg": float(target.get("recommended_correction") or 0.0),
+        "noise_floor_deg": floor,
+        "ratio_to_floor": float(ratio) if np.isfinite(ratio) else None,
+        # Excess over the floor, never negative. Conservative on purpose: both
+        # numbers are magnitudes of a noisy measurement, so subtracting the
+        # floor understates a real fault rather than inventing one.
+        "excess_deg": max(0.0, abs(deviation) - floor),
+        "direction": "increase" if deviation < 0 else "decrease",
+        "verdict": verdict,
+        "reportable": verdict in ("clear", "marginal", "saturated"),
+    }
+
+
+def score_swing(
+    swing_index: int,
+    error_analysis: Optional[Dict],
+    control_output: Optional[Dict],
+    is_reference_swing: bool = False,
+) -> Dict:
+    """
+    Score one swing.
+
+    Two independent measurements, kept separate because they can disagree and
+    the disagreement is informative:
+
+      typicality  — this swing's mean DTW distance to the OTHER swings, which
+                    needs no reference at all
+      contact     — the size of its contact-phase deviation from the baseline
+                    swing, counting only joints clear of their own noise floor
+
+    is_reference_swing: this swing IS the one the reference was built from, so
+    its contact deviation is an identity residual and its score would be a
+    tautology. Scored anyway, and flagged, rather than skipped — a missing
+    score is indistinguishable from a failure, and the demo has to show
+    something for every swing.
+    """
+    error_analysis = error_analysis or {}
+    control_output = control_output or {}
+
+    # --- typicality: reference-independent -------------------------------
+    row = error_analysis.get("pairwise_distances") or {}
+    others = [float(v) for v in row.values() if v is not None]
+    typicality_distance = float(np.mean(others)) if others else None
+    typicality_degrees = degrees_from_distance(typicality_distance)
+
+    # --- contact deviation ------------------------------------------------
+    targets = control_output.get("mpc_targets") or {}
+    joints = [classify_joint(name, data) for name, data in targets.items()]
+
+    # The baseline swing's deviations ARE the noise floor — the floor was
+    # measured from this swing aligned against a reference built from it. So
+    # nothing here can be signal, by construction, and every joint is forced to
+    # "noise" regardless of what the ratio says.
+    #
+    # This is not defensive rounding. The stored floors are rounded to two
+    # decimals, so the baseline's own knee came out at ratio 1.0024 and was
+    # classified "marginal", which had the baseline stroke recommending a
+    # correction to itself. More decimals would move that particular case and
+    # not the principle: a swing compared against itself has no residual that
+    # means anything.
+    if is_reference_swing:
+        for joint in joints:
+            joint["verdict"] = "noise"
+            joint["reportable"] = False
+            joint["excess_deg"] = 0.0
+
+    reportable = [j for j in joints if j["reportable"]]
+
+    # L2 over the floor-clearing excesses, matching how the known-fault
+    # calibration behaved when several joints were offset at once.
+    excesses = [j["excess_deg"] for j in joints if j["verdict"] == "clear"]
+    contact_degrees = (
+        float(np.linalg.norm(excesses)) if excesses else 0.0
+    )
+
+    # The headline is the CONTACT deviation, not typicality, and the reason is
+    # structural rather than a preference. At n = 3 there are only three pairs,
+    # so any two swings' mean-to-others share two thirds of their data:
+    # measured here, typicality came out 6.97 / 7.06 / 6.82 deg for three
+    # visibly different strokes. It cannot discriminate between swings at this
+    # sample size, and a per-swing score that returns the same number for every
+    # swing is not a score. Typicality stays in the breakdown, and it is the
+    # right basis for the VIDEO-level number where the pooling is the point.
+    #
+    # The cost is that this headline depends on the reference, so it is a
+    # tautology for the swing the reference came from — hence
+    # is_reference_swing and the caveat below.
+    total = score_from_degrees(contact_degrees, floor_deg=0.0)
+
+    caveats: List[str] = []
+    if is_reference_swing:
+        caveats.append(
+            "This swing is the baseline the other two are compared against, "
+            "so its contact deviation is a measurement residual rather than a "
+            "difference in technique."
+        )
+    if not excesses:
+        caveats.append(
+            "No joint deviated further than its own measurement noise at "
+            "contact."
+        )
+    if any(j["verdict"] == "saturated" for j in joints):
+        caveats.append(
+            "At least one correction is pinned at the controller's limit, so "
+            "its direction is meaningful but its size is not."
+        )
+
+    return {
+        "total": total,
+        "level": level_for_degrees(contact_degrees),
+        "basis": "repeatability",
+        "is_reference_swing": bool(is_reference_swing),
+        "breakdown": {
+            "typicality_distance": typicality_distance,
+            "typicality_deg": typicality_degrees,
+            "contact_deviation_deg": contact_degrees,
+            "dtw_distance_to_reference": error_analysis.get("dtw_distance"),
+            "joints": sorted(
+                joints, key=lambda j: abs(j["deviation_deg"]), reverse=True
+            ),
+            "joints_clear": [j["joint"] for j in joints
+                             if j["verdict"] == "clear"],
+            "joints_marginal": [j["joint"] for j in joints
+                                if j["verdict"] == "marginal"],
+            "joints_noise": [j["joint"] for j in joints
+                             if j["verdict"] == "noise"],
+        },
+        "caveats": caveats,
+    }
+
+
+# --------------------------------------------------------------------------
+# Per video
+# --------------------------------------------------------------------------
+
+
+def score_video(pairwise_values: List[float], swing_count: int) -> Dict:
+    """
+    Video-level repeatability, from the pairwise distances only.
+
+    README section 2 defines the consistency score as "the mean DTW distance
+    across all swings, measuring stroke repeatability". Those two halves pull
+    apart: the mean distance TO THE REFERENCE does not measure repeatability,
+    and collapses entirely when the reference is one of the swings. The
+    pairwise mean honours the stated purpose, which is the half worth keeping.
+
+    Returns None-valued fields below two swings rather than a number, because
+    repeatability is undefined for a single stroke and a zero there would read
+    as perfect consistency.
+    """
+    values = [float(v) for v in pairwise_values if v is not None]
+    if len(values) < 1 or swing_count < 2:
+        return {
+            "total": None,
+            "level": None,
+            "basis": "repeatability",
+            "pairs": len(values),
+            "note": "Repeatability needs at least two swings.",
+        }
+
+    mean = float(np.mean(values))
+    degrees = degrees_from_distance(mean)
+    floor_degrees = degrees_from_distance(DTW_NOISE_FLOOR)
+
+    return {
+        "total": score_from_degrees(degrees),
+        "level": level_for_degrees(degrees),
+        "basis": "repeatability",
+        "pairs": len(values),
+        "pairwise_mean": mean,
+        # Reported but NOT scored on. cv describes the spread of the pairwise
+        # distances, so it is small whenever the swings are uniformly far
+        # apart as well as when they are uniformly close — it says the
+        # differences are consistent, not that they are small.
+        "pairwise_cv": (
+            float(np.std(values, ddof=1) / mean) if len(values) > 1 and mean
+            else None
+        ),
+        "degree_equivalent": degrees,
+        "noise_floor_deg": floor_degrees,
+        "above_noise_floor": bool(
+            degrees is not None and floor_degrees is not None
+            and degrees > floor_degrees
+        ),
+    }
+
+
+# --------------------------------------------------------------------------
+# CLI smoke test
+# --------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import json
+    import sys
+
+    path = sys.argv[1] if len(sys.argv) > 1 else "result.json"
+    result = json.load(open(path, encoding="utf-8"))
+
+    pairs = []
+    for swing in result["swings"]:
+        row = (swing.get("error_analysis") or {}).get("pairwise_distances") or {}
+        for other, distance in row.items():
+            if distance is not None and int(other) > swing["swing_index"]:
+                pairs.append(distance)
+
+    video = score_video(pairs, result.get("swing_count") or 0)
+    print(f"VIDEO   {video['total']}/100   {video['level']}")
+    print(f"  pairwise mean {video['pairwise_mean']:.2f} -> "
+          f"{video['degree_equivalent']:.2f} deg equivalent   "
+          f"(floor {video['noise_floor_deg']:.2f} deg)")
+
+    for swing in result["swings"]:
+        window = reference_swing_window(
+            (swing.get("error_analysis") or {}).get("reference_id")
+        )
+        score = score_swing(
+            swing["swing_index"],
+            swing.get("error_analysis"),
+            swing.get("control_output"),
+            is_reference_swing=(
+                window is not None
+                and list(window) == list(swing.get("frame_range") or [])
+            ),
+        )
+        breakdown = score["breakdown"]
+        flag = "   [BASELINE]" if score["is_reference_swing"] else ""
+        print(f"\nswing {swing['swing_index']}   {score['total']}/100   "
+              f"{score['level']}{flag}")
+        print(f"  typicality {breakdown['typicality_deg']:.2f} deg   "
+              f"contact deviation {breakdown['contact_deviation_deg']:.2f} deg")
+        for joint in breakdown["joints"]:
+            print(f"    {joint['joint']:<9}{joint['deviation_deg']:7.2f} deg"
+                  f"   floor {joint['noise_floor_deg']:.2f}"
+                  f"   {joint['verdict']}")
