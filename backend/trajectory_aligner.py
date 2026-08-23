@@ -17,20 +17,28 @@ this version — `best_path` lives on `dtaidistance.dtw`, not `dtw_ndim`.
 Calling the README version raises AttributeError immediately. Confirmed by
 installing 2.4.0 and inspecting both modules directly, not by inference.
 
-BLOCKED (DEVLOG blocker 2): backend/reference/forehand.json is still empty.
-No qualifying instructional footage has been found — every candidate so far
-has failed either the duplicate-frame check or the "does it actually
-demonstrate correct technique" requirement, and the second of those needs a
-human judgment call this module cannot make. align_trajectories() itself has
-no dependency on the reference file's existence, so it is implemented and
-validated here against synthetic data, the same standalone-first strategy
-used for kalman_filter.py and mpc_controller.py before their consumers
-existed (see self_check() below — two synthetic cases: a near-identical
-time-warped copy, which should show small deviations, and the same copy
-with a deliberate +20 deg elbow offset simulating a technique flaw, which
-should be caught and correctly attributed to the elbow). Loading
-backend/reference/forehand.json and wiring this into
-pipeline._stage_aligning is NOT done here — see the TODO below.
+THE REFERENCE IS A FIXED, BUILT-IN ASSET
+-----------------------------------------
+backend/reference/forehand.json is loaded from one path, config's
+REFERENCE_FOREHAND_PATH, and is the same file for every upload. It belongs to
+the system, not to any user: whoever uploads a video, every swing in it is
+compared against this one stored trajectory.
+
+The reference currently shipped was extracted from IMG_7718 swing 0. That is a
+provenance fact, not a design property — nothing about the comparison depends
+on the reference having come from the uploader, and it does not for anyone
+except the developer testing with that same clip. When IMG_7718 IS the upload,
+its first swing is the identity case and scores at the floor by construction;
+scorer.py detects that from the reference's own provenance and suppresses its
+recommendations.
+
+What the reference does NOT claim is correctness. It is one recorded forehand,
+selected because it was the cleanest of three takes on the only qualifying clip
+available, never validated as good technique. A deviation against it means
+"unlike this recorded stroke", not "wrong". Sourcing a professional reference
+remains DEVLOG blocker 2, and needs pose-matched trimming before it can be used
+(Day 11) because instructional footage is cut to the stroke while a user's
+segment carries neutral padding at both ends.
 
 JOINT ORDERING
 --------------
@@ -42,15 +50,23 @@ reasoning Day 8 applied to MPC_Q_WEIGHTS: an implicit order is a
 silent-swap bug waiting for the day a joint is added or two callers
 populate their dicts in different orders.
 
-TODO before this can be wired into pipeline._stage_aligning:
-  1. Source and verify a reference video (blocker 2) and populate
-     backend/reference/forehand.json.
-  2. Decide what "current_error" (README section 3.4's MPC input) means in
-     terms of this module's output: the deviation at the contact frame only,
-     per README's literal wording, or something aggregated over a phase
-     window. Entangled with design gap 1 (the gate has no notion of phase)
-     — a decision to make once real deviation curves exist to look at, not
-     before.
+Both former TODOs are resolved. The reference is populated and wired into
+pipeline._stage_aligning; "current_error" is the deviation over a
+contact-anchored window, chosen from measured deviation curves rather than
+argued for (DEVLOG Day 12).
+
+ONE CONTRACT DECLARED IN THE FILE AND NOT ENFORCED HERE
+--------------------------------------------------------
+A built reference carries `advisory_phases`, and the shipped one lists
+"takeback": its window starts mid-stroke, so the reference's own takeback is
+truncated and deviations there are not trustworthy. Nothing reads that field.
+DTW aligns the whole series, and the contact window (contact_index +/- 5, so
+samples 70-80 against a takeback of [0, 75]) straddles the boundary.
+
+In practice this is harmless — samples 70-74 are the instant before contact,
+not the truncated opening — but it holds by accident rather than by
+construction. Either advisory_phases should be honoured or the field should be
+dropped. Recorded rather than silently relied on.
 """
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -109,6 +125,44 @@ def load_reference_document(path: Optional[Path] = None) -> Dict[str, Any]:
         print(f"WARNING: {PLACEHOLDER_WARNING}", file=sys.stderr)
 
     return data
+
+
+def _basename(path_like: Any) -> str:
+    """
+    Filename from a path recorded on any platform.
+
+    provenance["source_video"] is written by whichever machine built the
+    reference, so it can carry Windows separators while the reader runs on
+    POSIX or the reverse. pathlib only splits the separator of the platform it
+    is running on, so both are split by hand.
+    """
+    if not path_like:
+        return ""
+    text = str(path_like)
+    for separator in ("\\", "/"):
+        text = text.rsplit(separator, 1)[-1]
+    return text
+
+
+def reference_identity(document: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    The facts needed to recognise the swing this reference was cut from.
+
+    Returns {"source_video": str, "window_frames": [start, end] or None}.
+
+    Matching on the frame window ALONE is not safe: a segment is a fixed window
+    either side of a detected peak, so its start frame is essentially arbitrary
+    and another person's upload can land on [94, 253] by coincidence. The
+    consequence of a false match is silent — that swing would be treated as the
+    identity case and every recommendation for it suppressed — so the source
+    video has to agree too.
+    """
+    provenance = document.get("provenance") or {}
+    window = provenance.get("window_frames")
+    return {
+        "source_video": _basename(provenance.get("source_video")),
+        "window_frames": list(window) if window else None,
+    }
 
 
 def load_reference(path: Optional[Path] = None) -> Dict[str, List[float]]:

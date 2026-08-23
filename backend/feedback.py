@@ -13,10 +13,14 @@ and the reason this is not part of scorer.py.
 
 WHAT THE WORDING MAY AND MAY NOT CLAIM
 ---------------------------------------
-The active reference is a self-baseline, so a deviation means "unlike your own
-baseline stroke", never "wrong". Every line below is phrased that way, and the
-phrasing is load-bearing rather than decorative: the same numbers under a
+The reference is a fixed asset shared by every upload — one recorded forehand,
+never validated as good technique. So a deviation means "unlike the reference
+stroke", never "wrong". Every line below is phrased that way, and the phrasing
+is load-bearing rather than decorative: the same numbers under a verified
 professional reference would license "incorrect", and these do not.
+
+Do NOT say "your own baseline" here. That is true only when the upload happens
+to be the clip the reference was built from, and false for every real user.
 
 THE PRIORITY RULE IS TWO STEPS, NOT ONE
 ----------------------------------------
@@ -109,7 +113,7 @@ def build_state_layer(
 def build_error_layer(
     error_analysis: Optional[Dict], swing_score: Optional[Dict] = None
 ) -> Dict:
-    """Where and how far this swing departs from the baseline stroke."""
+    """Where and how far this swing departs from the reference stroke."""
     error_analysis = error_analysis or {}
     swing_score = swing_score or {}
     breakdown = swing_score.get("breakdown") or {}
@@ -122,13 +126,14 @@ def build_error_layer(
     if degrees is not None:
         lines.append(
             f"Overall this stroke sits about {degrees:.1f} deg of joint angle "
-            f"away from the baseline, against a measurement floor of "
+            f"away from the reference stroke, against a measurement floor of "
             f"{floor_degrees:.1f} deg."
         )
     if swing_score.get("is_reference_swing"):
         lines.append(
-            "This is the baseline stroke itself, so that distance is the "
-            "measurement's own residual and not a difference in movement."
+            "This is the stroke the reference was built from, so that distance "
+            "is the measurement's own residual and not a difference in "
+            "movement."
         )
 
     excluded = error_analysis.get("joints_excluded") or []
@@ -146,7 +151,7 @@ def build_error_layer(
                 f"Compared with the other strokes in this video it is "
                 f"{scorer.degrees_from_distance(float(np.mean(values))):.1f} "
                 f"deg away on average — this number does not depend on the "
-                f"baseline being correct."
+                f"reference at all."
             )
 
     return {
@@ -243,7 +248,7 @@ def build_control_layer(
     lines = [item["text"] for item in items]
     if not items:
         lines.append(
-            "Nothing at contact differed from the baseline by more than the "
+            "Nothing at contact differed from the reference by more than the "
             "measurement can resolve."
         )
     if suppressed:
@@ -322,9 +327,10 @@ def build_summary(video_score: Optional[Dict], swing_scores: List[Dict]) -> Dict
         lines.append(video_score["note"])
 
     lines.append(
-        "This measures repeatability, not correctness: the reference is one of "
-        "your own strokes, so a low score means your swings differ from each "
-        "other, not that any of them is wrong."
+        "This measures repeatability, not correctness. Each stroke is compared "
+        "against one stored reference forehand, and that reference has not been "
+        "verified as correct technique — so a difference means your stroke is "
+        "unlike the reference, not that it is wrong."
     )
 
     baseline = [s["swing_index"] for s in swing_scores
@@ -332,8 +338,8 @@ def build_summary(video_score: Optional[Dict], swing_scores: List[Dict]) -> Dict
     if baseline:
         indices = ", ".join(str(i + 1) for i in baseline)
         lines.append(
-            f"Swing {indices} is the baseline the others are measured against, "
-            f"so it scores at the top by construction."
+            f"Swing {indices} is the stroke the reference was built from, so it "
+            f"scores at the top by construction and carries no information."
         )
 
     return {
@@ -359,6 +365,7 @@ if __name__ == "__main__":
     # interpolation line, so this CLI showed less than the frontend would —
     # exactly the kind of divergence that misleads later debugging.
     perception_meta = result.get("video_meta") or {}
+    source_name = perception_meta.get("original_filename")
 
     pairs = []
     for swing in result["swings"]:
@@ -371,16 +378,13 @@ if __name__ == "__main__":
 
     swing_scores = []
     for swing in result["swings"]:
-        window = scorer.reference_swing_window(
-            (swing.get("error_analysis") or {}).get("reference_id")
-        )
+        frames = swing.get("frame_range") or [None, None]
         score = scorer.score_swing(
             swing["swing_index"],
             swing.get("error_analysis"),
             swing.get("control_output"),
-            is_reference_swing=(
-                window is not None
-                and list(window) == list(swing.get("frame_range") or [])
+            is_reference_swing=scorer.is_reference_swing(
+                swing.get("error_analysis"), source_name, frames[0], frames[1]
             ),
         )
         score["swing_index"] = swing["swing_index"]

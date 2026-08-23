@@ -168,6 +168,10 @@ def _stage_aligning(filtered_frames, segments, side="right"):
     # which is the bug DEVLOG Day 11 found at this exact boundary.
     reference_contact_index = reference_doc.get("contact_index")
     reference_n_samples = reference_doc.get("n_samples")
+    # Which swing this reference was cut from, so _write_scores can recognise
+    # the identity case when the developer's own test clip is the upload. For
+    # every other upload these simply never match, which is the point.
+    reference_identity = trajectory_aligner.reference_identity(reference_doc)
     if reference_n_samples is None and reference:
         reference_n_samples = len(next(iter(reference.values())))
 
@@ -199,6 +203,8 @@ def _stage_aligning(filtered_frames, segments, side="right"):
             "reference_id": reference_id,
             "reference_contact_index": reference_contact_index,
             "reference_n_samples": reference_n_samples,
+            "reference_source_video": reference_identity["source_video"],
+            "reference_window_frames": reference_identity["window_frames"],
             "dtw_distance": alignment["distance"],
             "deviation_curve": alignment["deviation_curve"],
             "max_deviation": alignment["max_deviation"],
@@ -617,22 +623,23 @@ def _write_scores(db, task: Task, swings) -> None:
     ran it, but score_total and score_level are mirrored out of `score`, which
     did not exist yet at that point.
 
-    The baseline swing is identified by parsing the window out of reference_id
-    and matching it against the swing's own frame range. When the reference was
-    built from one of these swings, that swing's deviation is an identity
-    residual and a score for it is a tautology. A failed parse returns None and
-    the swing is simply not flagged — the safe direction, since a wrong
-    baseline flag would suppress a real result.
+    The reference is a fixed asset shared by every upload, so for a normal user
+    NO swing is the baseline and this check never fires. It exists for the one
+    case where the upload happens to be the clip the reference was built from —
+    currently IMG_7718, the only qualifying footage available — where that
+    swing's deviation is an identity residual and a score for it would be a
+    tautology. Both the source video and the frame window must agree; see
+    scorer.is_reference_swing for why the window alone is not enough.
     """
     import scorer
 
     for swing in swings:
         error_analysis = swing.error_analysis or {}
-        window = scorer.reference_swing_window(error_analysis.get("reference_id"))
-        is_reference = (
-            window is not None
-            and window[0] == swing.start_frame
-            and window[1] == swing.end_frame
+        is_reference = scorer.is_reference_swing(
+            error_analysis,
+            task.original_filename,
+            swing.start_frame,
+            swing.end_frame,
         )
         score = scorer.score_swing(
             swing.swing_index,

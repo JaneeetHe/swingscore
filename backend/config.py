@@ -481,6 +481,17 @@ CONTACT_SMOOTHING_STEPS = 3
 # past contact at 75), so the two are not independent and the ratio below is a
 # first-order read, not a significance test.
 #
+# A LOWER BOUND FOR OTHER UPLOADS, not a calibrated precision. These were
+# measured on ONE clip — the one the reference was cut from — so they capture
+# only the resampling residual, the error that arises from comparing a segment
+# against a 200-sample reference. A different player brings error sources this
+# measurement never saw: different build, camera distance, stance, swing speed.
+#
+# So for a normal upload the true floor is AT LEAST this, probably more, and
+# above_noise_floor is correspondingly permissive — some noise will be reported
+# as a real difference. Tightening it would need the same identity measurement
+# repeated on other subjects, which needs other subjects.
+#
 # PROPERTY OF THIS REFERENCE, not of the method. Re-measure whenever the
 # reference changes by running the identity swing through the pipeline and
 # reading its contact deviations — that is exactly how these were obtained.

@@ -3,18 +3,22 @@ Composite scoring.
 
 WHAT THIS SCORES, AND WHAT IT DOES NOT
 ---------------------------------------
-The active reference is a SELF-BASELINE — swing 0 of the same clip. Every
-distance computed against it therefore measures similarity to one of this
-player's own strokes, not correctness of technique. README section 5's worked
-example labels a swing "intermediate", which implies a comparison against a
-population of players this project does not have and cannot get from n=1.
+The reference is a FIXED ASSET shared by every upload: one recorded forehand
+stored as backend/reference/forehand.json. It was never validated as good
+technique — it is the cleanest of three takes on the only qualifying clip
+available. A distance against it measures similarity to THAT stroke, so a
+deviation means "unlike the reference", not "wrong".
 
-So the score here is a REPEATABILITY score, and `basis` says so on every
-result. It answers "how alike are these strokes, and how far is this one from
-the others", which is exactly what the pairwise matrix measures and exactly
-what survives the reference being self-derived. A correctness score needs a
-professional reference plus subsequence alignment (DEVLOG blocker 2), and
-should not be faked in the meantime by relabelling this one.
+The score is therefore a REPEATABILITY score, and `basis` says so on every
+result. Two things support that reading: the pairwise matrix, which compares a
+user's swings to each other and needs no reference at all, and the contact
+deviation, which is relative to a fixed yardstick of unknown absolute accuracy.
+README section 5's worked example labels a swing "intermediate", implying a
+comparison against a population of players this project does not have.
+
+A correctness score needs a professional reference plus subsequence alignment
+(DEVLOG blocker 2), and should not be faked in the meantime by relabelling this
+one.
 
 DEGREES, NOT ARBITRARY UNITS
 -----------------------------
@@ -91,12 +95,9 @@ def reference_swing_window(reference_id: Optional[str]):
     """
     Recover (start, end) from a reference_id, or None if it cannot be read.
 
-    Ids look like `img7718-s0_20260821_f94-253_c154_n200_0fa37a95`, so the
-    window the reference was cut from is recoverable and a swing at those exact
-    frames is the identity case. Parsing a string is fragile, so every failure
-    path returns None and the caller falls back to saying nothing rather than
-    to guessing — a wrong identity flag is worse than a missing one, because it
-    would suppress a real result.
+    Used only as a fallback when the reference carries no provenance; the
+    authoritative source is provenance["window_frames"]. Every failure path
+    returns None so the caller says nothing rather than guessing.
     """
     if not reference_id:
         return None
@@ -117,6 +118,55 @@ def level_for_degrees(degrees: Optional[float]) -> Optional[str]:
         if degrees < threshold:
             return name
     return REPEATABILITY_LEVELS[-1][1]
+
+
+def _basename(path_like) -> str:
+    """Filename from a path recorded with either platform's separator."""
+    if not path_like:
+        return ""
+    text = str(path_like)
+    for separator in ("\\", "/"):
+        text = text.rsplit(separator, 1)[-1]
+    return text
+
+
+def is_reference_swing(
+    error_analysis: Optional[Dict],
+    original_filename: Optional[str],
+    start_frame: Optional[int],
+    end_frame: Optional[int],
+) -> bool:
+    """
+    Is THIS swing the one the reference was cut from?
+
+    Normally no. The reference is a fixed asset shared by every upload, so this
+    returns False for every user except someone re-uploading the clip the
+    reference happens to have been built from.
+
+    BOTH the source video and the frame window must agree. The window alone is
+    not enough: a segment is a fixed span either side of a detected peak, so its
+    start frame is essentially arbitrary and another person's upload can land on
+    [94, 253] by coincidence. The failure would be SILENT — that swing would be
+    treated as the identity case and every recommendation for it suppressed — so
+    it has to be ruled out rather than merely made unlikely.
+
+    Returns False whenever either fact is missing. A missing flag costs one
+    tautological score on the developer's own clip; a wrong flag hides a real
+    result from a real user.
+    """
+    error_analysis = error_analysis or {}
+    source = _basename(error_analysis.get("reference_source_video"))
+    if not source or not original_filename:
+        return False
+    if source.lower() != _basename(original_filename).lower():
+        return False
+
+    window = error_analysis.get("reference_window_frames")
+    if not window:
+        window = reference_swing_window(error_analysis.get("reference_id"))
+    if not window or len(window) != 2:
+        return False
+    return int(window[0]) == start_frame and int(window[1]) == end_frame
 
 
 def noise_floor_for(joint: str) -> float:
@@ -194,11 +244,11 @@ def score_swing(
       contact     — the size of its contact-phase deviation from the baseline
                     swing, counting only joints clear of their own noise floor
 
-    is_reference_swing: this swing IS the one the reference was built from, so
-    its contact deviation is an identity residual and its score would be a
-    tautology. Scored anyway, and flagged, rather than skipped — a missing
-    score is indistinguishable from a failure, and the demo has to show
-    something for every swing.
+    is_reference_swing: this swing IS the one the fixed reference was built
+    from, which happens only when that clip is re-uploaded. Its contact
+    deviation is then an identity residual and its score a tautology. Scored
+    anyway, and flagged, rather than skipped — a missing score is
+    indistinguishable from a failure, and every swing has to show something.
     """
     error_analysis = error_analysis or {}
     control_output = control_output or {}
@@ -256,9 +306,9 @@ def score_swing(
     caveats: List[str] = []
     if is_reference_swing:
         caveats.append(
-            "This swing is the baseline the other two are compared against, "
-            "so its contact deviation is a measurement residual rather than a "
-            "difference in technique."
+            "This is the exact stroke the reference was built from, so its "
+            "deviation is a measurement residual rather than a difference in "
+            "movement."
         )
     if not excesses:
         caveats.append(
@@ -375,18 +425,18 @@ if __name__ == "__main__":
           f"{video['degree_equivalent']:.2f} deg equivalent   "
           f"(floor {video['noise_floor_deg']:.2f} deg)")
 
+    source_name = (result.get("video_meta") or {}).get("original_filename")
+
     for swing in result["swings"]:
-        window = reference_swing_window(
-            (swing.get("error_analysis") or {}).get("reference_id")
+        frames = swing.get("frame_range") or [None, None]
+        identity = is_reference_swing(
+            swing.get("error_analysis"), source_name, frames[0], frames[1]
         )
         score = score_swing(
             swing["swing_index"],
             swing.get("error_analysis"),
             swing.get("control_output"),
-            is_reference_swing=(
-                window is not None
-                and list(window) == list(swing.get("frame_range") or [])
-            ),
+            is_reference_swing=identity,
         )
         breakdown = score["breakdown"]
         flag = "   [BASELINE]" if score["is_reference_swing"] else ""

@@ -236,6 +236,12 @@ class Task(Base):
             "consistency_score": self.consistency_score,
             "consistency": self.consistency_detail(),
             "video_meta": {
+                # The uploaded filename, needed downstream to recognise the one
+                # case where the upload IS the clip the fixed reference was
+                # built from. Without it the offline CLI path cannot make that
+                # check and the API path can, which is the kind of divergence
+                # that misleads debugging later.
+                "original_filename": self.original_filename,
                 "fps": self.fps,
                 "frame_count": self.frame_count,
                 "detection_rate": self.detection_rate,
