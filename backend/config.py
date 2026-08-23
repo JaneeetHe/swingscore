@@ -582,6 +582,22 @@ REPEATABILITY_LEVELS = (
 # how those two read by eye on the deviation curves.
 CONTACT_SIGNIFICANCE_RATIO = 1.5
 
+# Ratio below which a deviation is treated as noise outright, with nothing
+# said about it. PRESENTATION CHOICE.
+#
+# Not 1.0. The floors are stored rounded to two decimals, so a deviation that
+# genuinely sits ON its floor lands a fraction either side of it — the
+# reference swing's own knee measured a ratio of 1.0024 and was reported as
+# "possibly bend the knee more by about 1 deg". That is a statement with no
+# information in it, and rounding is not the real problem: a ratio of 1.02 is
+# not meaningfully different from 1.00 whoever the player is.
+#
+# 1.1 is deliberately narrow. It only removes the band where the deviation and
+# its own floor are indistinguishable; the marginal band (1.1 to 1.5) still
+# reports, hedged. On the measured data it changes nothing — swing 1's knee is
+# 0.87 and swing 2's shoulder is 1.31, both already on the correct side.
+CONTACT_NOISE_RATIO = 1.1
+
 # --------------------------------------------------------------------------
 # Pipeline stages (must stay in sync with the frontend progress page)
 # --------------------------------------------------------------------------

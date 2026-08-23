@@ -44,6 +44,7 @@ import numpy as np
 from config import (
     CONTACT_NOISE_FLOOR_DEFAULT_DEG,
     CONTACT_NOISE_FLOOR_DEG,
+    CONTACT_NOISE_RATIO,
     CONTACT_SIGNIFICANCE_RATIO,
     DTW_DISTANCE_PER_DEGREE,
     DTW_NOISE_FLOOR,
@@ -192,7 +193,11 @@ def classify_joint(joint: str, target: Dict) -> Dict:
       clear     — comfortably above its own noise floor, report the magnitude
       marginal  — above the floor but inside CONTACT_SIGNIFICANCE_RATIO of it,
                   report it as a possibility rather than a fault
-      noise     — at or below the floor, say nothing
+      noise     — within CONTACT_NOISE_RATIO of the floor, say nothing. The
+                  cutoff is slightly above 1.0 on purpose: a deviation sitting
+                  on its own floor is indistinguishable from it, and reporting
+                  "possibly, by about 1 deg" for a ratio of 1.002 is a sentence
+                  with no information in it
 
     A saturated action overrides all three: the magnitude is pinned at the
     bound and only the sign carries information (DEVLOG design gap 9).
@@ -204,7 +209,7 @@ def classify_joint(joint: str, target: Dict) -> Dict:
 
     if target.get("saturated"):
         verdict = "saturated"
-    elif ratio <= 1.0:
+    elif ratio <= CONTACT_NOISE_RATIO:
         verdict = "noise"
     elif ratio < CONTACT_SIGNIFICANCE_RATIO:
         verdict = "marginal"

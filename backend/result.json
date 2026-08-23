@@ -1,5 +1,5 @@
 {
-  "task_id": "f8f3a93a-ade6-4137-b633-f26629c4f4d6",
+  "task_id": "ca5faad1-a85d-4a75-b5de-91e8471ef434",
   "status": "completed",
   "swing_count": 3,
   "consistency_score": 87.99118374379675,
@@ -42,6 +42,7 @@
     }
   },
   "video_meta": {
+    "original_filename": "IMG_7718.mov",
     "fps": 59.9752509280902,
     "frame_count": 727,
     "detection_rate": 1.0,
@@ -66,8 +67,8 @@
     "lines": [
       "Your strokes differ from one another by about 7.0 deg of joint angle on average \u2014 repeatable.",
       "The measurement itself is only good to about 2.3 deg, so differences smaller than that are not real.",
-      "This measures repeatability, not correctness: the reference is one of your own strokes, so a low score means your swings differ from each other, not that any of them is wrong.",
-      "Swing 1 is the baseline the others are measured against, so it scores at the top by construction."
+      "This measures repeatability, not correctness. Each stroke is compared against one stored reference forehand, and that reference has not been verified as correct technique \u2014 so a difference means your stroke is unlike the reference, not that it is wrong.",
+      "Swing 1 is the stroke the reference was built from, so it scores at the top by construction and carries no information."
     ]
   },
   "swings": [
@@ -1395,6 +1396,11 @@
         "reference_id": "img7718-s0_20260821_f94-253_c154_n200_0fa37a95",
         "reference_contact_index": 75,
         "reference_n_samples": 200,
+        "reference_source_video": "IMG_7718.mov",
+        "reference_window_frames": [
+          94,
+          253
+        ],
         "dtw_distance": 29.412313983694684,
         "deviation_curve": {
           "elbow": [
@@ -3269,10 +3275,10 @@
               "correction_deg": 1.4027041946073358,
               "noise_floor_deg": 1.49,
               "ratio_to_floor": 1.0004533529838688,
-              "excess_deg": 0.0006754959459647214,
+              "excess_deg": 0.0,
               "direction": "decrease",
-              "verdict": "marginal",
-              "reportable": true
+              "verdict": "noise",
+              "reportable": false
             },
             {
               "joint": "trunk",
@@ -3287,17 +3293,16 @@
             }
           ],
           "joints_clear": [],
-          "joints_marginal": [
-            "knee"
-          ],
+          "joints_marginal": [],
           "joints_noise": [
             "elbow",
             "shoulder",
+            "knee",
             "trunk"
           ]
         },
         "caveats": [
-          "This swing is the baseline the other two are compared against, so its contact deviation is a measurement residual rather than a difference in technique.",
+          "This is the exact stroke the reference was built from, so its deviation is a measurement residual rather than a difference in movement.",
           "No joint deviated further than its own measurement noise at contact."
         ],
         "swing_index": 0
@@ -3343,10 +3348,10 @@
                 "correction_deg": 1.4027041946073358,
                 "noise_floor_deg": 1.49,
                 "ratio_to_floor": 1.0004533529838688,
-                "excess_deg": 0.0006754959459647214,
+                "excess_deg": 0.0,
                 "direction": "decrease",
-                "verdict": "marginal",
-                "reportable": true
+                "verdict": "noise",
+                "reportable": false
               },
               {
                 "joint": "trunk",
@@ -3361,17 +3366,16 @@
               }
             ],
             "joints_clear": [],
-            "joints_marginal": [
-              "knee"
-            ],
+            "joints_marginal": [],
             "joints_noise": [
               "elbow",
               "shoulder",
+              "knee",
               "trunk"
             ]
           },
           "caveats": [
-            "This swing is the baseline the other two are compared against, so its contact deviation is a measurement residual rather than a difference in technique.",
+            "This is the exact stroke the reference was built from, so its deviation is a measurement residual rather than a difference in movement.",
             "No joint deviated further than its own measurement noise at contact."
           ],
           "swing_index": 0
@@ -6363,27 +6367,17 @@
             "2": 85.20636590189116
           },
           "lines": [
-            "Overall this stroke sits about 2.3 deg of joint angle away from the baseline, against a measurement floor of 2.3 deg.",
-            "This is the baseline stroke itself, so that distance is the measurement's own residual and not a difference in movement.",
-            "Compared with the other strokes in this video it is 7.0 deg away on average \u2014 this number does not depend on the baseline being correct."
+            "Overall this stroke sits about 2.3 deg of joint angle away from the reference stroke, against a measurement floor of 2.3 deg.",
+            "This is the stroke the reference was built from, so that distance is the measurement's own residual and not a difference in movement.",
+            "Compared with the other strokes in this video it is 7.0 deg away on average \u2014 this number does not depend on the reference at all."
           ]
         },
         "control": {
-          "targets": [
-            {
-              "rank": 1,
-              "joint": "knee",
-              "deviation_deg": 1.4906754959459647,
-              "correction_deg": 1.4027041946073358,
-              "noise_floor_deg": 1.49,
-              "ratio_to_floor": 1.0004533529838688,
-              "confidence": "marginal",
-              "text": "Possibly bend the knee more by about 1 deg, though this one is close enough to the measurement noise that it may not be real."
-            }
-          ],
+          "targets": [],
           "suppressed": [
             "elbow",
             "shoulder",
+            "knee",
             "trunk"
           ],
           "anchor": {
@@ -6512,8 +6506,8 @@
           },
           "model_note": "Corrections are angle changes at the contact phase, computed by a constrained optimiser. They describe what the model would change, not what a player can execute in a single stroke.",
           "lines": [
-            "Possibly bend the knee more by about 1 deg, though this one is close enough to the measurement noise that it may not be real.",
-            "Not shown, because the difference was smaller than what the measurement can resolve for that joint: elbow, shoulder, trunk."
+            "Nothing at contact differed from the reference by more than the measurement can resolve.",
+            "Not shown, because the difference was smaller than what the measurement can resolve for that joint: elbow, shoulder, knee, trunk."
           ]
         }
       }
@@ -7842,6 +7836,11 @@
         "reference_id": "img7718-s0_20260821_f94-253_c154_n200_0fa37a95",
         "reference_contact_index": 75,
         "reference_n_samples": 200,
+        "reference_source_video": "IMG_7718.mov",
+        "reference_window_frames": [
+          94,
+          253
+        ],
         "dtw_distance": 101.50311703100903,
         "deviation_curve": {
           "elbow": [
@@ -13124,8 +13123,8 @@
             "2": 87.59381996920793
           },
           "lines": [
-            "Overall this stroke sits about 8.0 deg of joint angle away from the baseline, against a measurement floor of 2.3 deg.",
-            "Compared with the other strokes in this video it is 7.1 deg away on average \u2014 this number does not depend on the baseline being correct."
+            "Overall this stroke sits about 8.0 deg of joint angle away from the reference stroke, against a measurement floor of 2.3 deg.",
+            "Compared with the other strokes in this video it is 7.1 deg away on average \u2014 this number does not depend on the reference at all."
           ]
         },
         "control": {
@@ -14614,6 +14613,11 @@
         "reference_id": "img7718-s0_20260821_f94-253_c154_n200_0fa37a95",
         "reference_contact_index": 75,
         "reference_n_samples": 200,
+        "reference_source_video": "IMG_7718.mov",
+        "reference_window_frames": [
+          94,
+          253
+        ],
         "dtw_distance": 94.8018934202276,
         "deviation_curve": {
           "elbow": [
@@ -19760,8 +19764,8 @@
             "1": 87.59381996920793
           },
           "lines": [
-            "Overall this stroke sits about 7.5 deg of joint angle away from the baseline, against a measurement floor of 2.3 deg.",
-            "Compared with the other strokes in this video it is 6.8 deg away on average \u2014 this number does not depend on the baseline being correct."
+            "Overall this stroke sits about 7.5 deg of joint angle away from the reference stroke, against a measurement floor of 2.3 deg.",
+            "Compared with the other strokes in this video it is 6.8 deg away on average \u2014 this number does not depend on the reference at all."
           ]
         },
         "control": {

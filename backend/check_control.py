@@ -3,20 +3,34 @@
 Shows the contact anchor, where each joint's deviation extremum landed, and
 whether that deviation clears the joint's measured noise floor.
 
-The floor matters more than it looks. The active reference is built from
-swing 0 of this clip, so swing 0's contact deviation is an identity residual
-rather than a fault — and it is NOT uniform across joints, because the
-residual scales with how fast each angle is moving at contact. Elbow and
-shoulder carry a floor an order of magnitude above trunk's, so raw magnitudes
-rank the joints in almost the opposite order to their signal-to-noise.
+The floor is per joint and varies about tenfold, so raw magnitudes rank the
+joints in almost the opposite order to their signal-to-noise. It was measured
+on the one clip the reference was cut from, which makes it a LOWER BOUND for
+anyone else: another player brings error sources that measurement never saw.
+
+Whether any swing here is the reference's own source is decided from the data,
+not assumed. An earlier version of this script asserted "swing 0 built the
+reference" unconditionally, which is true only when the developer's own clip is
+the upload and misleading for every other one.
 """
 import json
 import sys
 
 try:
-    from config import CONTACT_NOISE_FLOOR_DEFAULT_DEG, CONTACT_NOISE_FLOOR_DEG
+    from config import (
+        CONTACT_NOISE_FLOOR_DEFAULT_DEG,
+        CONTACT_NOISE_FLOOR_DEG,
+        CONTACT_NOISE_RATIO,
+        CONTACT_SIGNIFICANCE_RATIO,
+    )
 except ImportError:  # run from outside backend/
     CONTACT_NOISE_FLOOR_DEG, CONTACT_NOISE_FLOOR_DEFAULT_DEG = {}, 6.67
+    CONTACT_NOISE_RATIO, CONTACT_SIGNIFICANCE_RATIO = 1.1, 1.5
+
+try:
+    import scorer
+except ImportError:
+    scorer = None
 
 
 def floor_for(joint, target):
@@ -29,22 +43,50 @@ def floor_for(joint, target):
     return float(CONTACT_NOISE_FLOOR_DEG)
 
 
+def baseline_index(result):
+    """Index of the swing the reference was cut from, or None.
+
+    Decided from the reference's provenance against the uploaded filename, the
+    same two-part check scorer uses — never from the position in the list.
+    Returns None when the check is unavailable, which is the honest answer for
+    a result produced before those fields existed.
+    """
+    if scorer is None:
+        return None
+    source = (result.get("video_meta") or {}).get("original_filename")
+    for swing in result["swings"]:
+        frames = swing.get("frame_range") or [None, None]
+        if scorer.is_reference_swing(
+            swing.get("error_analysis"), source, frames[0], frames[1]
+        ):
+            return swing["swing_index"]
+    return None
+
+
 result = json.load(open(sys.argv[1] if len(sys.argv) > 1 else "result.json",
                         encoding="utf-8"))
+baseline = baseline_index(result)
 
 for swing in result["swings"]:
     control = swing.get("control_output") or {}
     anchor = control.get("anchor") or {}
     index = swing["swing_index"]
 
+    tag = "   [REFERENCE SOURCE]" if index == baseline else ""
     print(f"\nswing {index}   anchor={anchor.get('anchor')}   "
-          f"model={control.get('model')}   solver_ok={control.get('solver_ok')}")
+          f"model={control.get('model')}   "
+          f"solver_ok={control.get('solver_ok')}{tag}")
 
+    window = anchor.get("user_frame_offsets")
     if anchor.get("anchor") != "contact":
         print(f"  FELL BACK: {anchor.get('fallback_reason')}")
+    elif not window:
+        # Defensive: this is a debug script, and dying on a missing key hides
+        # every swing after it. Say what is absent and carry on.
+        print("  contact anchor recorded, but no user_frame_offsets to check "
+              "it against")
     else:
         true_contact = swing["peak_frame"] - swing["frame_range"][0]
-        window = anchor["user_frame_offsets"]
         centre = (window[0] + window[1]) / 2
         print(f"  reference contact {anchor['reference_contact_index']} "
               f"+/-{anchor['window_half_samples']} samples -> "
@@ -63,10 +105,10 @@ for swing in result["swings"]:
 
         if target.get("saturated"):
             verdict = "SATURATED - direction only"
-        elif ratio <= 1.0:
+        elif ratio <= CONTACT_NOISE_RATIO:
             verdict = "below floor - not reportable"
-        elif ratio < 1.5:
-            verdict = "marginal - within 1.5x of noise"
+        elif ratio < CONTACT_SIGNIFICANCE_RATIO:
+            verdict = f"marginal - within {CONTACT_SIGNIFICANCE_RATIO}x of noise"
         else:
             verdict = "clear of noise"
 
@@ -84,6 +126,13 @@ for swing in result["swings"]:
         print(f"  predicted |e|  {head} -> ... -> {norms[-1]:.3f}")
 
 print("\n" + "=" * 72)
-print("Swing 0 built the reference, so its row IS the floor and every ratio")
-print("there is 1.00 by construction. Read the other swings against it.")
+if baseline is not None:
+    print(f"Swing {baseline} is the stroke the reference was cut from, so its row IS")
+    print("the floor and every ratio there is 1.00 by construction. Read the")
+    print("other swings against it.")
+else:
+    print("No swing here is the reference's own source, so every ratio is a real")
+    print("comparison. The floors were measured on a different clip, so they are")
+    print("a lower bound: a ratio near 1 means the difference is unresolvable,")
+    print("not that it is absent.")
 print("=" * 72)

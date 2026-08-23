@@ -26,6 +26,14 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+# Optional: this script is also run from outside backend/ to re-print a saved
+# result, where the project modules are not importable. Without scorer the
+# report simply omits the baseline note rather than asserting one.
+try:
+    import scorer
+except ImportError:
+    scorer = None
+
 BASE = "http://localhost:8000"
 
 
@@ -146,9 +154,22 @@ def report(result: dict) -> None:
     print(f"  accuracy        to_ref      n={to_ref.get('n')}  "
           f"mean {num(to_ref.get('mean'))}  cv {num(to_ref.get('cv'), 4)}")
     print("\n  Repeatability holds regardless of the reference. Accuracy is only")
-    print("  as good as the reference is - and when the reference was built from")
-    print("  one of these swings, that swing's to_ref is near zero by")
-    print("  construction and is not a good score.")
+    print("  as good as the reference is, and the shipped reference is one")
+    print("  recorded stroke that was never verified as correct technique.")
+
+    source = (result.get("video_meta") or {}).get("original_filename")
+    baseline = None
+    if scorer is not None:
+        for s in swings:
+            frames = s.get("frame_range") or [None, None]
+            if scorer.is_reference_swing(
+                s.get("error_analysis"), source, frames[0], frames[1]
+            ):
+                baseline = s["swing_index"]
+                break
+    if baseline is not None:
+        print(f"  Swing {baseline} is the stroke the reference was cut from, so its")
+        print("  to_ref is near zero by construction and is not a score.")
 
     print("\nCONTROL OUTPUT")
     for s in swings:
