@@ -243,23 +243,85 @@ def build_control_layer(
             "text": text,
         })
 
-    suppressed = [j["joint"] for j in joints if not j["reportable"]]
+    # Two reasons a joint can be absent, and they are not interchangeable.
+    #
+    #   below_noise_floor          the deviation cannot be told apart from
+    #                              measurement error
+    #   below_reporting_threshold  it was measured perfectly well and is being
+    #                              withheld by CONTACT_REPORT_MIN_DEG
+    #
+    # This used to be one list with one sentence, which said the measurement
+    # could not resolve the difference. For a policy-suppressed joint that is
+    # false and specific — IMG_7718 swing 2's elbow was 2.79x its own floor,
+    # entirely resolvable, held back only because 4.88 < 5.0. A wrong reason a
+    # reader can act on is worse than a vague one, so the cause is branched on
+    # here rather than assumed.
+    #
+    # Branching on suppression_reason and not on verdict: a future third cause
+    # would otherwise inherit whichever sentence its verdict happened to match.
+    # The fallback covers a score dict produced before scorer.py grew the
+    # field, and infers only the case that was possible then.
+    def _reason(j: Dict) -> str:
+        r = j.get("suppression_reason")
+        if r:
+            return r
+        return ("below_reporting_threshold"
+                if j.get("verdict") == "sub_threshold"
+                else "below_noise_floor")
+
+    unresolvable = sorted(j["joint"] for j in joints
+                          if not j["reportable"]
+                          and _reason(j) == "below_noise_floor")
+    withheld = sorted(j["joint"] for j in joints
+                      if not j["reportable"]
+                      and _reason(j) == "below_reporting_threshold")
+    suppressed = sorted(unresolvable + withheld)
 
     lines = [item["text"] for item in items]
     if not items:
-        lines.append(
-            "Nothing at contact differed from the reference by more than the "
-            "measurement can resolve."
-        )
-    if suppressed:
+        # The old wording blamed the measurement unconditionally. When a joint
+        # was withheld by policy that misattributes a reporting decision to the
+        # equipment, so the claim is now made only when it is true.
+        if withheld:
+            lines.append(
+                "Nothing at contact differed enough from the reference to be "
+                "worth reporting."
+            )
+        else:
+            lines.append(
+                "Nothing at contact differed from the reference by more than "
+                "the measurement can resolve."
+            )
+    if unresolvable:
         lines.append(
             f"Not shown, because the difference was smaller than what the "
-            f"measurement can resolve for that joint: {', '.join(suppressed)}."
+            f"measurement can resolve for that joint: "
+            f"{', '.join(unresolvable)}."
+        )
+    if withheld:
+        # The closing clause is the point of the sentence. A joint whose
+        # threshold is high enough that it never publishes reads as "fine" to
+        # anyone shown only what was published, and for knee and trunk those
+        # thresholds are stop-losses for a dropout and an untrustworthy floor —
+        # not findings that the legs were correct.
+        lines.append(
+            f"Measured but not reported, being below the reporting threshold "
+            f"for that joint: {', '.join(withheld)}. That is not a finding "
+            f"that they were correct."
         )
 
     return {
         "targets": items,
+        # Kept as the union so the existing field contract does not move.
+        # confidence on a target still takes exactly three values (clear,
+        # marginal, saturated): sub_threshold is never reportable, so it cannot
+        # reach a target and no renderer needs a new case.
         "suppressed": suppressed,
+        # The same joints split by cause, for a renderer that wants to show
+        # them differently. "withheld" is the one that must not be presented as
+        # a clean result.
+        "suppressed_unresolvable": unresolvable,
+        "suppressed_withheld": withheld,
         "anchor": anchor,
         # The model's own rollout under the returned plan. A statement about
         # the controller, not a prediction about the athlete: under A = I,

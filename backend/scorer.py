@@ -45,6 +45,7 @@ from config import (
     CONTACT_NOISE_FLOOR_DEFAULT_DEG,
     CONTACT_NOISE_FLOOR_DEG,
     CONTACT_NOISE_RATIO,
+    CONTACT_REPORT_MIN_DEG,
     CONTACT_SIGNIFICANCE_RATIO,
     DTW_DISTANCE_PER_DEGREE,
     DTW_NOISE_FLOOR,
@@ -179,6 +180,32 @@ def noise_floor_for(joint: str) -> float:
     return float(CONTACT_NOISE_FLOOR_DEG)
 
 
+def report_min_for(joint: str) -> float:
+    """
+    Smallest contact deviation worth reporting for one joint, in degrees.
+
+    A DIFFERENT QUESTION FROM THE NOISE FLOOR, which is the whole reason this
+    exists separately. The floor answers "below this I cannot tell"; this
+    answers "above this it is worth a player's attention". Deriving the second
+    from the first — as a pure ratio test does — lets a joint's REPORTING
+    sensitivity be set by its MEASUREMENT precision.
+
+    trunk is the case that forced the split. Its floor is 0.71, so a 2.34 deg
+    deviation reads as 3.29x and publishes as a clear fault, while the same
+    2.34 deg at the elbow reads as 1.34x and says nothing. The joint that is
+    measured most precisely ends up the most talkative, which is backwards.
+
+    Missing joints return 0.0, which disables the threshold and leaves the
+    ratio test alone in charge for that joint. That is the conservative
+    direction: a joint nobody has set a threshold for keeps reporting rather
+    than falling silent, because a silence is indistinguishable from "no fault
+    found" and would be the more misleading default.
+    """
+    if isinstance(CONTACT_REPORT_MIN_DEG, dict):
+        return float(CONTACT_REPORT_MIN_DEG.get(joint, 0.0))
+    return float(CONTACT_REPORT_MIN_DEG)
+
+
 # --------------------------------------------------------------------------
 # Per swing
 # --------------------------------------------------------------------------
@@ -188,29 +215,61 @@ def classify_joint(joint: str, target: Dict) -> Dict:
     """
     Decide whether one joint's contact deviation is reportable.
 
-    Three outcomes, deliberately not two:
+    Four non-reportable-or-not outcomes, and the two silent ones are NOT the
+    same state:
 
-      clear     — comfortably above its own noise floor, report the magnitude
-      marginal  — above the floor but inside CONTACT_SIGNIFICANCE_RATIO of it,
-                  report it as a possibility rather than a fault
-      noise     — within CONTACT_NOISE_RATIO of the floor, say nothing. The
-                  cutoff is slightly above 1.0 on purpose: a deviation sitting
-                  on its own floor is indistinguishable from it, and reporting
-                  "possibly, by about 1 deg" for a ratio of 1.002 is a sentence
-                  with no information in it
+      clear          — above its floor by CONTACT_SIGNIFICANCE_RATIO and above
+                       its reporting threshold, so report the magnitude
+      marginal       — above both, but inside CONTACT_SIGNIFICANCE_RATIO of the
+                       floor: report it as a possibility rather than a fault
+      sub_threshold  — comfortably MEASURABLE but below CONTACT_REPORT_MIN_DEG,
+                       so say nothing. The deviation is real; it is being
+                       withheld by a reporting policy
+      noise          — within CONTACT_NOISE_RATIO of the floor, so it cannot be
+                       told apart from measurement error. The cutoff is
+                       slightly above 1.0 on purpose: a deviation sitting on
+                       its own floor is indistinguishable from it, and
+                       reporting "possibly, by about 1 deg" for a ratio of
+                       1.002 is a sentence with no information in it
 
-    A saturated action overrides all three: the magnitude is pinned at the
+    WHY sub_threshold IS NOT FOLDED INTO noise. They have different causes and
+    a report that conflates them tells the player something false. IMG_7718
+    swing 2's elbow at 4.88 deg is 2.79x its floor — comfortably resolvable,
+    withheld only because 4.88 < 5.0. Calling that "below what the measurement
+    can resolve" would be a wrong-but-plausible explanation, which is worse
+    than a vague one. `suppression_reason` carries the distinction so the
+    report can give the true reason.
+
+    ORDER MATTERS: the noise test runs BEFORE the threshold test, so a joint
+    failing both is reported as noise. The measurement limit is the more
+    fundamental fact, and it is the one that does not change if someone edits
+    a threshold.
+
+    A saturated action overrides all of it: the magnitude is pinned at the
     bound and only the sign carries information (DEVLOG design gap 9).
+
+    NOTE ON THE SCORE. `score_swing` sums excesses over `clear` joints only, so
+    raising a reporting threshold also RAISES the score — the same stroke looks
+    better because fewer joints qualify. That follows the precedent already set
+    by `marginal`, which has always been excluded, but it does mean the score
+    moves when a presentation constant moves. Worth knowing before reading a
+    score change as a change in the stroke.
     """
     deviation = float(target.get("current_deviation") or 0.0)
     floor = target.get("noise_floor")
     floor = float(floor) if floor is not None else noise_floor_for(joint)
     ratio = abs(deviation) / floor if floor > 0 else float("inf")
+    report_min = report_min_for(joint)
 
+    suppression_reason = None
     if target.get("saturated"):
         verdict = "saturated"
     elif ratio <= CONTACT_NOISE_RATIO:
         verdict = "noise"
+        suppression_reason = "below_noise_floor"
+    elif abs(deviation) <= report_min:
+        verdict = "sub_threshold"
+        suppression_reason = "below_reporting_threshold"
     elif ratio < CONTACT_SIGNIFICANCE_RATIO:
         verdict = "marginal"
     else:
@@ -222,12 +281,20 @@ def classify_joint(joint: str, target: Dict) -> Dict:
         "correction_deg": float(target.get("recommended_correction") or 0.0),
         "noise_floor_deg": floor,
         "ratio_to_floor": float(ratio) if np.isfinite(ratio) else None,
+        # The policy threshold this joint was judged against, carried so a
+        # reader can tell a withheld-by-policy result from an unmeasurable one
+        # without re-deriving it from config.
+        "report_min_deg": report_min,
         # Excess over the floor, never negative. Conservative on purpose: both
         # numbers are magnitudes of a noisy measurement, so subtracting the
         # floor understates a real fault rather than inventing one.
         "excess_deg": max(0.0, abs(deviation) - floor),
         "direction": "increase" if deviation < 0 else "decrease",
         "verdict": verdict,
+        # None when the joint IS reported. feedback.py should branch on this
+        # rather than on `verdict`, so that adding a future suppression cause
+        # does not silently inherit the wrong explanatory sentence.
+        "suppression_reason": suppression_reason,
         "reportable": verdict in ("clear", "marginal", "saturated"),
     }
 
@@ -284,6 +351,11 @@ def score_swing(
             joint["verdict"] = "noise"
             joint["reportable"] = False
             joint["excess_deg"] = 0.0
+            # Kept consistent with the forced verdict. "below_noise_floor" is
+            # the literally correct reason here: this swing's deviations ARE
+            # the floor, so it is the measurement limit and not a policy
+            # threshold that silences them.
+            joint["suppression_reason"] = "below_noise_floor"
 
     reportable = [j for j in joints if j["reportable"]]
 
@@ -316,14 +388,44 @@ def score_swing(
             "movement."
         )
     if not excesses:
-        caveats.append(
-            "No joint deviated further than its own measurement noise at "
-            "contact."
-        )
+        # Wording matters here. The old text said nothing cleared "measurement
+        # noise", which is only true when every joint was silenced by the
+        # floor. A joint held back by CONTACT_REPORT_MIN_DEG was measured
+        # perfectly well, so claiming otherwise would misattribute a policy
+        # decision to the equipment.
+        held_back = [j for j in joints
+                     if j.get("suppression_reason") == "below_reporting_threshold"]
+        if held_back:
+            caveats.append(
+                "No joint deviated far enough at contact to be worth "
+                "reporting. Some differences were measured but fell below the "
+                "reporting threshold for their joint."
+            )
+        else:
+            caveats.append(
+                "No joint deviated further than its own measurement noise at "
+                "contact."
+            )
     if any(j["verdict"] == "saturated" for j in joints):
         caveats.append(
             "At least one correction is pinned at the controller's limit, so "
             "its direction is meaningful but its size is not."
+        )
+
+    # A joint whose threshold is high enough that it never publishes is not
+    # "fine" — it is unassessed, and the two are indistinguishable to a reader
+    # who is only shown what was published. knee and trunk currently sit here:
+    # their thresholds are stop-losses for a dropout and an untrustworthy
+    # floor, not judgements that the legs matter less.
+    policy_suppressed = sorted(
+        j["joint"] for j in joints
+        if j.get("suppression_reason") == "below_reporting_threshold"
+    )
+    if policy_suppressed and not is_reference_swing:
+        caveats.append(
+            "Measured but not reported, being below the reporting threshold "
+            f"for that joint: {', '.join(policy_suppressed)}. This is not a "
+            "finding that they were correct."
         )
 
     return {
@@ -343,6 +445,11 @@ def score_swing(
                              if j["verdict"] == "clear"],
             "joints_marginal": [j["joint"] for j in joints
                                 if j["verdict"] == "marginal"],
+            # Listed separately from joints_noise on purpose: these were
+            # measurable and are absent by policy. Collapsing the two lists
+            # would make an editable constant look like a measurement limit.
+            "joints_sub_threshold": [j["joint"] for j in joints
+                                     if j["verdict"] == "sub_threshold"],
             "joints_noise": [j["joint"] for j in joints
                              if j["verdict"] == "noise"],
         },

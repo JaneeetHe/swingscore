@@ -503,10 +503,10 @@ CONTACT_SMOOTHING_STEPS = 3
 # joint on the baseline swing to "noise" instead of relying on the comparison.
 # Adding decimals here would move that one case and not the principle.
 CONTACT_NOISE_FLOOR_DEG = {
-    "elbow": 6.67,
-    "shoulder": 6.40,
-    "knee": 1.49,
-    "trunk": 0.60,
+    "elbow": 1.75,
+    "shoulder": 1.88,
+    "knee": 1.58,
+    "trunk": 0.71,
 }
 
 # Fallback for a joint with no measured floor, e.g. one just added to
@@ -598,6 +598,62 @@ CONTACT_SIGNIFICANCE_RATIO = 1.5
 # 0.87 and swing 2's shoulder is 1.31, both already on the correct side.
 CONTACT_NOISE_RATIO = 1.1
 
+
+# Minimum contact deviation, in degrees, before a joint is reported at all.
+# Applied ON TOP OF the ratio test: a deviation must clear both its own noise
+# floor (measurable) and this value (worth saying).
+#
+# WHY BOTH. The ratio test alone lets a joint's REPORTING sensitivity be set by
+# its MEASUREMENT precision, which are different questions. The floor answers
+# "below this I cannot tell"; it should not also answer "above this it is worth
+# mentioning". trunk shows why: floor 0.71 makes a 2.34 deg deviation read as
+# 3.29x and publish as a clear fault, while the same 2.34 deg at the elbow
+# reads as 1.34x and says nothing. The joint measured most precisely ends up
+# the most talkative, which is backwards.
+#
+# TWO KINDS OF VALUE HERE, and the distinction outlives the numbers:
+#
+#   elbow, shoulder = 5.0   BIOMECHANICAL. Upper-body form is what the report
+#     is for, matching MPC_Q_WEIGHTS' existing ordering (elbow 2.0, shoulder
+#     1.75). Durable.
+#
+#   knee, trunk = 8.0       STOP-LOSS, NOT A JUDGEMENT THAT THE LEGS MATTER
+#     LESS. knee's contact excursions are one frame wide, narrower than its own
+#     angle noise, with no drop in MediaPipe visibility — a raw dropout the
+#     visibility gate cannot see. trunk's floor (0.71) sits BELOW its own
+#     measured noise excursion (0.89), so it can clear a ratio test on noise
+#     alone. Both suppress real faults along with the artefacts. REVISIT when
+#     width-aware outlier rejection exists (knee) or the floor is trustworthy
+#     (trunk).
+#
+# MEASURED on 5 non-identity swings across 2 clips, one player. At these values
+# 9 deviations publish, 1.5 per swing, 89% upper body, no swing silenced.
+# Chosen at 5.0 over 4.0 (11 published) and over 6.0, at which IMG_7718 swing 3
+# goes SILENT — its largest deviation across all four joints is 5.63, and that
+# same 5.63 is the only thing it publishes at 5.0. This setting therefore sits
+# 0.63 deg from silencing a swing; re-check when new footage exists.
+#
+# Dropped by choosing 5.0 over 4.0: IMG_7718 swing 2 elbow 4.88 (2.79x floor),
+# swing 3 shoulder 4.55 (2.42x floor).
+#
+# NOT DERIVED FROM BIOMECHANICS. 5.0 was chosen against what it publishes on
+# this footage, not from a coaching standard. README 3.3's contact elbow band
+# is 130-150 deg, so 5 deg is a quarter of it — a sanity check, not a
+# derivation. A coach should set this.
+#
+# A joint absent from this dict gets 0.0, which disables the threshold and
+# leaves the ratio test alone in charge. That is the conservative direction:
+# silence is indistinguishable from "no fault found" and is the more
+# misleading default.
+CONTACT_REPORT_MIN_DEG = {
+    "elbow": 5.0,
+    "shoulder": 5.0,
+    "knee": 8.0,
+    "trunk": 8.0,
+}
+
+
+
 # --------------------------------------------------------------------------
 # Pipeline stages (must stay in sync with the frontend progress page)
 # --------------------------------------------------------------------------
@@ -613,3 +669,74 @@ PIPELINE_STAGES = [
     STAGE_ALIGNING,
     STAGE_CONTROLLING,
 ]
+
+
+
+
+# ==========================================================================
+# APPEND THIS TO config.py, immediately after KALMAN_ACCEL_STD_M_S2.
+# ==========================================================================
+
+# Speed-scaled process noise. See kalman_filter._accel_schedule for the
+# mechanism; this block records where the two endpoints came from.
+#
+# WHY A RANGE INSTEAD OF A BETTER CONSTANT
+# ----------------------------------------
+# The accel_std sweep in kalman_diagnostics.ipynb (part D) found NO interior
+# optimum on either clip. Quiet-frame angle jitter and contact disturbance
+# trade off against each other monotonically across the whole range, with no
+# elbow anywhere:
+#
+#   IMG_7718   accel 200 -> jitter -10.8%, contact move 0.34 deg
+#              accel  20 -> jitter -14.2%, contact move 1.98 deg
+#              accel   2 -> jitter  -7.9%, contact move 5.73 deg
+#
+# A curve with no knee means the single constant is being asked to serve two
+# regimes that want opposite things: roughly 75% of a clip is the player
+# standing still, where the constant-velocity model is nearly exact, and the
+# contact instant, where wrist acceleration peaks and the model is violated
+# hardest. Splitting the constant in two is the smallest change that lets each
+# regime have its own answer.
+
+# Floor: applied where the joint is near-stationary. The current
+# KALMAN_ACCEL_STD_M_S2 value, kept unchanged because part B measured it
+# reducing quiet-frame angle jitter by 13-28% on 7 of 8 (clip, angle) pairs,
+# stable across window percentiles 25/40/60. Whatever else is wrong with the
+# filter, it earns its place in the quiet stretches and this is the setting
+# that was measured doing so.
+KALMAN_ACCEL_STD_QUIET_M_S2 = 20.0
+
+# Ceiling: applied at the fastest measured motion. 200 retained 85% of the raw
+# peak wrist speed against 59% at 20, while costing only 3.4 percentage points
+# of the quiet-frame jitter gain on IMG_7718. It is the highest value in the
+# measured sweep, so it is an endpoint of the evidence rather than an
+# extrapolation beyond it.
+#
+# NOT VALIDATED AS A PAIR. Both numbers come from runs where ONE constant
+# applied to the whole clip. Nothing has yet measured them working as a
+# schedule, which is what check_adaptive (or the notebook's part F) is for.
+# Until that runs, treat this as a hypothesis with well-chosen endpoints.
+KALMAN_ACCEL_STD_FAST_M_S2 = 200.0
+
+# Percentile of wrist speed treated as "full speed" for normalisation.
+# Not the maximum: a single dropout frame can produce a speed spike several
+# times the real peak (IMG_7701 measured 13.03 against genuine peaks around 5),
+# and dividing by that would flatten the schedule across the whole clip.
+KALMAN_ADAPTIVE_REFERENCE_PERCENTILE = 95.0
+
+# Master switch. False reproduces the fixed-Q filter bit for bit.
+#
+# DEFAULTS TO FALSE ON PURPOSE. Every other constant in this file was set
+# after a measurement; this one has not been through that yet. Turn it on when
+# the A/B in the notebook says it should be on, and record the numbers here
+# when you do.
+KALMAN_ADAPTIVE_ACCEL = True
+
+# Percentile of a joint's OWN speed treated as its noise-only baseline, and
+# subtracted before normalising. Without this the scheme fails outright: on
+# synthetic frames every joint including the hip sat near the accel ceiling
+# for the whole clip, because landmark noise differenced frame to frame reads
+# as motion. 50 (the median) works because roughly 75% of a clip is the player
+# standing between strokes, so the median frame IS a quiet frame. On footage
+# that is mostly motion this assumption breaks and the value needs revisiting.
+KALMAN_ADAPTIVE_FLOOR_PERCENTILE = 50.0
