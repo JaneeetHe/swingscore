@@ -29,3 +29,18 @@ uploads/
 
 # Generated overlay videos
 outputs/
+
+# Node
+node_modules/
+dist/
+
+# Runtime outputs
+outputs/
+
+# SQLite WAL sidecars
+*.db-shm
+*.db-wal
+
+# Raw footage
+*.mov
+*.mp4

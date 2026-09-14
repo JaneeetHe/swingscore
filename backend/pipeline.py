@@ -31,6 +31,8 @@ import traceback
 from typing import Optional
 import numpy as np
 import concurrent.futures
+
+import config
 from config import (
     CONTACT_NOISE_FLOOR_DEFAULT_DEG,
     CONTACT_NOISE_FLOOR_DEG,
@@ -181,8 +183,10 @@ def _stage_aligning(filtered_frames, segments, side="right"):
         raw_series = trajectory_aligner.raw_angle_series(
             filtered_frames, start, end, side=side
         )
-        filtered_series = trajectory_aligner.filtered_angle_series(
-            filtered_frames, start, end, side=side
+        filtered_series, kept_offsets = (
+            trajectory_aligner.filtered_angle_series_with_offsets(
+                filtered_frames, start, end, side=side
+            )
         )
         rmse_by_joint = kalman_filter.swing_rmse(filtered_frames, start, end)
         mean_rmse = (
@@ -194,6 +198,13 @@ def _stage_aligning(filtered_frames, segments, side="right"):
             "filtered_trajectories": filtered_series,
             "kalman_rmse": mean_rmse,
             "kalman_rmse_by_joint": rmse_by_joint,
+            # Which window-relative frame each dense sample came from.
+            # _dense drops any frame where some joint is unusable, so without
+            # this every index in error_analysis and control_output is a dense
+            # index that LOOKS like a frame offset. Nothing noticed because
+            # IMG_7718 drops no frames; the overlay renderer is the first
+            # consumer that would draw on the wrong frames if it were absent.
+            "kept_frame_offsets": kept_offsets,
         }
 
         alignment = trajectory_aligner.align_trajectories(filtered_series, reference)
@@ -550,6 +561,72 @@ def _stage_controlling(error_analyses, fps, side="right"):
 # --------------------------------------------------------------------------
 
 
+def _stage_rendering(db, task: Task, filtered_frames, fps, swings) -> None:
+    """
+    Render one overlay clip per swing (README section 3.5).
+
+    A render failure does NOT fail the task. Every number a report needs is
+    already committed by the time this runs, and throwing away a completed
+    analysis because an encoder was missing would be the wrong trade. The
+    reason is recorded and the report simply has no video.
+
+    Diagnostics land in perception_meta because Swing has no column for them
+    and create_all cannot add one (DEVLOG design gap 6). That is a compromise,
+    not a home: they belong in a proper column once Alembic exists. The URL
+    itself needs no storage at all — Swing.overlay_url derives it from the
+    filename, the same read-time pattern as Task.summary_detail.
+    """
+    import overlay
+
+    payload = []
+    for swing in swings:
+        state = swing.state_estimation or {}
+        error = swing.error_analysis or {}
+        payload.append({
+            "swing_index": swing.swing_index,
+            "start": swing.start_frame,
+            "end": swing.end_frame,
+            "peak_frame": swing.peak_frame,
+            "angles": state.get("filtered_trajectories") or {},
+            "kept_offsets": state.get("kept_frame_offsets"),
+            "alignment_path": error.get("alignment_path") or [],
+            "deviation_curve": error.get("deviation_curve") or {},
+            "dtw_distance": error.get("dtw_distance"),
+            "anchor": (swing.control_output or {}).get("anchor") or {},
+            "score": swing.score or {},
+        })
+
+    meta = dict(task.perception_meta or {})
+    try:
+        results = overlay.render_swing_overlays(
+            task.video_path,
+            filtered_frames,
+            fps,
+            payload,
+            config.OUTPUT_DIR,
+            task.id,
+        )
+        meta["overlay"] = {
+            "clips": len(results),
+            "codecs": sorted({r["codec"] for r in results}),
+            # False means the file downloads fine and shows a black box in a
+            # <video> element, because OpenCV fell back to MPEG-4 Part 2 and
+            # no ffmpeg was on PATH. Recorded because that looks like a
+            # rendering bug and is not one.
+            "browser_safe": all(r["browser_safe"] for r in results),
+            # False means kept_frame_offsets was missing — a task analysed
+            # before that field existed — so the renderer used the identity
+            # map and the marks are only right if no frame was dropped.
+            "index_mapped": all(r["index_mapped"] for r in results),
+        }
+    except Exception as exc:  # noqa: BLE001 — a missing video is not a failed analysis
+        traceback.print_exc()
+        meta["overlay"] = {"error": f"{type(exc).__name__}: {exc}"}
+
+    task.perception_meta = meta
+    db.commit()
+
+
 def _peak_for(segment, peaks) -> Optional[int]:
     """
     The speed peak a segment was built around.
@@ -747,6 +824,15 @@ def run_pipeline(task_id: str, stop_after: Optional[str] = None):
         # takes microseconds, and Day 8 already had to fix two progress tables
         # disagreeing with each other.
         _write_scores(db, task, swings)
+
+        # --- Stage 5: overlay rendering ------------------------------------
+        # This one IS a stage, unlike scoring: it decodes the video a second
+        # time and writes files, so it is slow enough and failure-prone enough
+        # that a progress page showing nothing for a minute would be wrong.
+        # TaskStage.RENDERING and its 92% anchor already existed in
+        # models.STAGE_PROGRESS, unused, waiting for this.
+        _enter(db, task, TaskStage.RENDERING)
+        _stage_rendering(db, task, filtered_frames, meta["fps"], swings)
 
         _enter(db, task, TaskStage.DONE)
 

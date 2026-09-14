@@ -169,6 +169,12 @@ class Task(Base):
     # --- video-level results ---
     swing_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     consistency_score: Mapped[Optional[float]] = mapped_column(Float)
+    # A render of the WHOLE take, which v1 deliberately does not produce: on
+    # the test clips about 74% of frames belong to no swing, so the useful
+    # artifact is one clip per swing and that URL is derived per row in
+    # Swing.overlay_url. Left null rather than pointed at one swing's clip,
+    # because "the overlay for this video" and "the overlay for swing 0" are
+    # different claims and only one of them would be true.
     overlay_video_url: Mapped[Optional[str]] = mapped_column(String(512))
 
     # --- timestamps ---
@@ -410,8 +416,33 @@ class Swing(Base):
             "error_analysis": self.error_analysis,
             "control_output": self.control_output,
             "score": self.score,
+            "overlay_video_url": self.overlay_url(),
             "feedback": self.feedback_detail(),
         }
+
+    def overlay_url(self) -> Optional[str]:
+        """
+        URL of this swing's overlay clip, or None if it was not rendered.
+
+        Derived from the filename rather than stored, for the same reason as
+        Task.summary_detail: it is a pure function of values this row already
+        owns, a stored copy could fall out of step with what is actually on
+        disk, and the column could not be added to an existing database
+        without a migration create_all cannot perform.
+
+        The file is checked for rather than assumed. A render that failed, a
+        task analysed before overlay.py existed, and an outputs directory that
+        was cleared all produce the same correct answer: no video.
+        """
+        import config
+        import overlay
+
+        path = overlay.overlay_path(
+            config.OUTPUT_DIR, self.task_id, self.swing_index
+        )
+        if not path.exists():
+            return None
+        return overlay.overlay_url(self.task_id, self.swing_index)
 
     def feedback_detail(self) -> dict[str, Any]:
         """Three-layer structured feedback, derived at read time.

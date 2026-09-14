@@ -207,6 +207,24 @@ def generate_placeholder_reference(path: Optional[Path] = None) -> None:
     print(PLACEHOLDER_WARNING)
 
 
+def _keep_mask(series: Dict[str, List["angles.AngleSample"]]) -> List[int]:
+    """
+    Indices where EVERY joint has a usable sample.
+
+    Split out of _dense so that the keep decision has exactly one
+    implementation. A caller that needs to map a dense index back to a frame
+    can now ask for the mask that produced it instead of recomputing the
+    predicate — two predicates for one question is how design gap 7 happened.
+    """
+    if not series:
+        return []
+    n = len(next(iter(series.values())))
+    return [
+        i for i in range(n)
+        if all(samples[i].usable for samples in series.values())
+    ]
+
+
 def _dense(series: Dict[str, List["angles.AngleSample"]]) -> Dict[str, List[float]]:
     """
     Drop frames where ANY joint is unusable, keeping only frames where every
@@ -221,14 +239,17 @@ def _dense(series: Dict[str, List["angles.AngleSample"]]) -> Dict[str, List[floa
     them) is safe and avoids inventing coordinates for something that feeds
     a score. angles.py deliberately leaves this decision to the downstream
     consumer; this is that decision, made and documented.
+
+    THE COST, STATED: the returned index is a position in the dense series,
+    NOT a frame offset, and the difference is not recoverable from the return
+    value. Every index downstream inherits that — the DTW path's user side,
+    deviation_curve, anchor.user_frame_offsets, anchor.peak_by_joint. Anything
+    that has to land on a video frame must use
+    filtered_angle_series_with_offsets instead. This is DEVLOG design gap 8's
+    kept_frame_indices, and it stayed invisible because the clip every
+    threshold was measured on drops no frames at all.
     """
-    if not series:
-        return {}
-    n = len(next(iter(series.values())))
-    keep = [
-        i for i in range(n)
-        if all(samples[i].usable for samples in series.values())
-    ]
+    keep = _keep_mask(series)
     return {
         joint: [samples[i].value for i in keep]
         for joint, samples in series.items()
@@ -243,6 +264,37 @@ def raw_angle_series(
     window = analyzer.to_angle_frames(frames[start:end + 1])
     series = angles.compute_series(window, side=side)
     return _dense(series)
+
+
+def filtered_angle_series_with_offsets(
+    frames: List[dict], start: int, end: int, side: str = "right"
+) -> Tuple[Dict[str, List[float]], List[int]]:
+    """
+    filtered_angle_series, plus the window-relative frame offset that each
+    dense sample came from.
+
+    Returned together rather than as two calls because both must come from the
+    SAME compute_series pass. Recomputing the mask separately would mean a
+    second traversal of the same frames, and any divergence between the two
+    would put the annotations on the wrong frames without failing anything.
+
+    The offsets are relative to `start`, not absolute frame numbers: the
+    consumers that need them (overlay rendering) already work in window
+    coordinates, and an absolute number would have to be un-offset again at
+    every use.
+    """
+    window = []
+    for f in frames[start:end + 1]:
+        wf = f.get("world_filtered") or {}
+        pts = {j: v for j, v in wf.items() if v is not None}
+        window.append({"world": pts})
+    series = angles.compute_series(window, side=side)
+    keep = _keep_mask(series)
+    dense = {
+        joint: [samples[i].value for i in keep]
+        for joint, samples in series.items()
+    }
+    return dense, keep
 
 
 def filtered_angle_series(
@@ -261,14 +313,12 @@ def filtered_angle_series(
     (world_filtered[joint] is None, only possible on leading frames) is
     simply omitted from that frame's points dict, which
     angles.compute_angle already treats as MISSING.
+
+    Kept as the two-line wrapper it now is so that existing callers do not
+    have to care about the offsets they never asked for.
     """
-    window = []
-    for f in frames[start:end + 1]:
-        wf = f.get("world_filtered") or {}
-        pts = {j: v for j, v in wf.items() if v is not None}
-        window.append({"world": pts})
-    series = angles.compute_series(window, side=side)
-    return _dense(series)
+    return filtered_angle_series_with_offsets(frames, start, end, side)[0]
+
 
 def _stack(series: Dict[str, Sequence[float]], joints: Sequence[str]) -> np.ndarray:
     """(T, D) array in the given joint order. Raises on a missing joint —
