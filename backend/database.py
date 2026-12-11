@@ -11,20 +11,21 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
-from pathlib import Path
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+import config
 from models import Base  # use `from .models import Base` once running as a package
 
 # --------------------------------------------------------------------------
 # Engine
 # --------------------------------------------------------------------------
 
-BACKEND_DIR = Path(__file__).resolve().parent
-DEFAULT_SQLITE_PATH = BACKEND_DIR / "swingscore.db"
+# config.SQLITE_PATH is backend/swingscore.db locally, or
+# $SWINGSCORE_DATA_DIR/swingscore.db when that variable is set.
+DEFAULT_SQLITE_PATH = config.SQLITE_PATH
 
 DATABASE_URL = os.getenv(
     "SWINGSCORE_DATABASE_URL",

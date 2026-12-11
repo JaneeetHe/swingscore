@@ -5,8 +5,9 @@ All filesystem paths are resolved as absolute paths from this file's location,
 so the project behaves identically on Windows (development) and Linux (Railway).
 All tunable algorithm constants live here — do not hardcode them in modules.
 
-This module is CONSTANTS ONLY. It imports nothing beyond pathlib and performs
-no filesystem side effects at import time, so standalone diagnostic scripts
+This module is CONSTANTS ONLY. It imports nothing beyond os and pathlib and
+performs no filesystem side effects at import time (reading an environment
+variable is not one), so standalone diagnostic scripts
 (diagnose.py, check_clip.py, check_gate.py) can read thresholds from it
 without pulling in opencv or creating directories. Helper functions that need
 opencv belong in analyzer.py.
@@ -27,6 +28,7 @@ UNIT CONVENTION
     >0.99 visibility. Confidence and correctness are independent.
 """
 
+import os
 from pathlib import Path
 
 # --------------------------------------------------------------------------
@@ -37,9 +39,30 @@ from pathlib import Path
 BACKEND_DIR = Path(__file__).resolve().parent
 BASE_DIR = BACKEND_DIR.parent
 
-UPLOAD_DIR = BASE_DIR / "uploads"
-OUTPUT_DIR = BASE_DIR / "outputs"
+# Runtime data: everything the running service writes. Unset (local
+# development), the layout is exactly what it has always been: uploads/ and
+# outputs/ at the project root, the SQLite file in backend/. Set it (for
+# example SWINGSCORE_DATA_DIR=/data on Railway, where /data is a persistent
+# volume) and every runtime file moves under that one directory, so a redeploy
+# keeps them. Code and shipped assets (the model file, the reference) are not
+# runtime data and never move.
+DATA_DIR_ENV = "SWINGSCORE_DATA_DIR"
+_data_dir_value = os.getenv(DATA_DIR_ENV, "").strip()
+DATA_DIR = Path(_data_dir_value).resolve() if _data_dir_value else None
+_RUNTIME_ROOT = DATA_DIR if DATA_DIR is not None else BASE_DIR
+
+UPLOAD_DIR = _RUNTIME_ROOT / "uploads"
+OUTPUT_DIR = _RUNTIME_ROOT / "outputs"
+# Per-frame landmark archives for uploads whose owner consented to keep them.
+LANDMARK_DIR = _RUNTIME_ROOT / "landmarks"
 REFERENCE_DIR = BACKEND_DIR / "reference"
+
+# The SQLite file. database.py builds its default URL from this; it is the
+# only module that decides the database location (DEVLOG design gap 5).
+SQLITE_PATH = (
+    DATA_DIR / "swingscore.db" if DATA_DIR is not None
+    else BACKEND_DIR / "swingscore.db"
+)
 
 # The model file lives beside the code, not at the project root. It was moved
 # into backend/ during the Day 7 repository cleanup; this constant was the
@@ -58,6 +81,8 @@ def ensure_directories() -> None:
     """
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    LANDMARK_DIR.mkdir(parents=True, exist_ok=True)
+    SQLITE_PATH.parent.mkdir(parents=True, exist_ok=True)
     REFERENCE_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -84,10 +109,11 @@ def odd_frames_from_seconds(seconds: float, fps: float, minimum: int = 3) -> int
 # Database
 # --------------------------------------------------------------------------
 
-# Resolves to the project root, which is where the live database has always
-# been. The backend/swingscore.db* files are orphans from a mistaken cleanup
-# and are never read by this config — delete them.
-DATABASE_URL = f"sqlite:///{BASE_DIR / 'swingscore.db'}"
+# The database URL is decided in database.py, not here: SWINGSCORE_DATABASE_URL
+# if set, otherwise SQLite at SQLITE_PATH above. A DATABASE_URL constant used
+# to live here pointing at the project root while database.py actually used
+# backend/ (DEVLOG design gap 5); nothing read it, and its comment told the
+# reader to delete the live database. Removed so there is one source.
 
 # --------------------------------------------------------------------------
 # Upload constraints
