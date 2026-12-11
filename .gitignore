@@ -5,6 +5,14 @@ output.mp4
 
 # MediaPipe model files
 *.task
+# Except the one the pipeline runs on. It is committed on purpose: every
+# measured threshold in config.py (noise floors, DTW_DISTANCE_PER_DEGREE)
+# was calibrated on this exact file, so the deployed image must use it rather
+# than download a 'latest' model that can change underneath them.
+# 5,777,746 bytes, sha256 59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a
+!backend/pose_landmarker.task
+# Local test environments
+venv_test/
 
 # Python virtual environment
 venv/
