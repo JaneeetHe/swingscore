@@ -59,9 +59,10 @@ export default function Progress() {
       <>
         <h1>Analysis stopped</h1>
         <div className="failure" style={{ marginTop: 20 }}>
-          <p>
-            It stopped during <b>{task.stage}</b>.
-          </p>
+          {/* No "it stopped during <stage>" line: Task.fail() sets stage to
+              "failed", so it always read "stopped during failed". A rejected
+              clip's message explains itself; any other failure carries its
+              stage inside error_message as "[stage] ...". */}
           <p className="note">
             {task.error_message ||
               "The pipeline reported no reason, which itself is worth a look at the server log."}

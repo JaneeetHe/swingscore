@@ -36,8 +36,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from angles import compute_series, summarise
-from analyzer import extract_landmarks, interpolate_missing, to_angle_frames
+from analyzer import extract_landmarks, interpolate_missing
 from config import (
     ANALYSIS_LONG_EDGE_PX,
     GATE_MAX_CONTIGUOUS_GAP_SECONDS,
@@ -47,85 +46,13 @@ from config import (
     VISIBILITY_GATE,
     frames_from_seconds,
 )
+from qualification import check_landmarks
 
 
-def longest_gated_run(samples) -> tuple[int, int]:
-    """Return (length, start_index) of the longest unbroken unusable run."""
-    best = best_start = run = start = 0
-    for i, s in enumerate(samples):
-        if not getattr(s, "usable", False):
-            if run == 0:
-                start = i
-            run += 1
-            if run > best:
-                best, best_start = run, start
-        else:
-            run = 0
-    return best, best_start
-
-
-def match_joint(report_keys, wanted: str) -> str | None:
-    """
-    Resolve a gate joint name against whatever angles.py actually reports.
-
-    The gate is configured with bare names ("elbow"), while angles.py may key
-    its report by side ("right_elbow"). Matching on suffix keeps the two from
-    having to agree on a naming convention, and makes a genuine mismatch
-    visible as a missing joint rather than a silent pass.
-    """
-    if wanted in report_keys:
-        return wanted
-    matches = [k for k in report_keys if k == wanted or k.endswith("_" + wanted)]
-    return matches[0] if len(matches) == 1 else None
-
-
-def evaluate(report, runs, fps) -> tuple[bool, list[str]]:
-    """
-    Apply the gate.
-
-    Two criteria, and the second is the one that matters.
-
-    The usable-rate criterion alone passed a clip whose elbow scored 0.795 —
-    read as "nearly good enough". It was not. The 86 gated frames were not
-    scattered: motion blur peaks when the wrist is fastest, which is contact,
-    so they clustered into a single 23-frame run. A hole that long swallows an
-    entire contact phase, and DTW would then align a swing with no contact in
-    it — while contact is where the primary biomechanical constraint and the
-    largest MPC state weight both live.
-
-    The gap limit is in seconds, so it means the same thing at 29 and 60 fps.
-    Expressed in frames it would silently tighten by half when the shooting
-    protocol moved to 60 fps.
-    """
-    max_gap_frames = frames_from_seconds(GATE_MAX_CONTIGUOUS_GAP_SECONDS, fps)
-    reasons: list[str] = []
-
-    for wanted in GATE_REQUIRED_JOINTS:
-        key = match_joint(report.keys(), wanted)
-        if key is None:
-            reasons.append(
-                f"{wanted}: not found in the angle report "
-                f"(reported: {', '.join(sorted(report.keys())) or 'nothing'})"
-            )
-            continue
-
-        rate = report[key]["usable_rate"]
-        if rate < GATE_MIN_USABLE_RATE:
-            reasons.append(
-                f"{key}: usable_rate {rate:.3f} below {GATE_MIN_USABLE_RATE}"
-            )
-
-        run, at = runs.get(key, (0, 0))
-        if run > max_gap_frames:
-            reasons.append(
-                f"{key}: longest contiguous gated run {run} frames "
-                f"({run / fps:.2f}s) exceeds {max_gap_frames} "
-                f"({GATE_MAX_CONTIGUOUS_GAP_SECONDS:.2f}s), starting at frame "
-                f"{at}. This is the criterion that matters — a hole this long "
-                f"probably contains a whole contact phase."
-            )
-
-    return (not reasons), reasons
+# The verdict (longest_gated_run, match_joint and the two criteria) lives in
+# qualification.check_landmarks, which the upload pipeline also runs (DEVLOG
+# design gap 18). This script only prints, so it cannot disagree with what a
+# real upload is told.
 
 
 def main() -> None:
@@ -154,14 +81,11 @@ def main() -> None:
     if not args.no_interpolate:
         frames = interpolate_missing(frames, fps)
 
-    series = compute_series(
-        to_angle_frames(frames),
-        side=args.side,
-        visibility_floor=args.visibility_floor,
+    gate = check_landmarks(
+        frames, fps, side=args.side, visibility_floor=args.visibility_floor
     )
-    report = summarise(series)
-    runs = {name: longest_gated_run(s) for name, s in series.items()}
-    passed, reasons = evaluate(report, runs, fps)
+    report, runs = gate.report, gate.runs
+    passed, reasons = gate.passed, gate.failures
 
     max_gap_frames = frames_from_seconds(GATE_MAX_CONTIGUOUS_GAP_SECONDS, fps)
     interp_budget = frames_from_seconds(MAX_INTERPOLATION_GAP_SECONDS, fps)

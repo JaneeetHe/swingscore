@@ -101,13 +101,24 @@ def _stage_perceiving(video_path, on_progress=None):
     # converted per clip, so the same constant behaves correctly at 29 and
     # 60 fps.
     frames = analyzer.interpolate_missing(frames, meta["fps"])
+
+    # Landmark gate (DEVLOG gap 18), on the frames already extracted, so
+    # MediaPipe never runs twice. Before segmentation: a clip whose arm is
+    # hidden through contact must not reach DTW at all.
+    import qualification
+    gate = qualification.check_landmarks(frames, meta["fps"])
+    if not gate.passed:
+        print("[qualification] landmark gate failed: " + " | ".join(gate.failures))
+    gate.raise_if_failed()
+
     segments = analyzer.detect_swings(frames, meta["fps"])
     peaks = analyzer.describe_peaks(frames, meta["fps"])
 
     if not segments:
-        raise ValueError(
-            "No swings detected. The video may be too short, too dark, or the "
-            "player may not be fully visible."
+        raise qualification.ClipRejected(
+            ["No forehand swing was found in the video. It needs at least one "
+             "full swing with your whole body in frame."],
+            ["detect_swings returned no segments"],
         )
 
     return frames, meta, segments, peaks
@@ -759,6 +770,19 @@ def run_pipeline(task_id: str, stop_after: Optional[str] = None):
         # --- Stage 1: perception -------------------------------------------
         _enter(db, task, TaskStage.PERCEIVING)
 
+        # Container and pixel check (DEVLOG gap 18) BEFORE MediaPipe, so a
+        # slowed-down, portrait or too-short clip is rejected in seconds
+        # instead of after minutes of pose extraction. Not its own TaskStage:
+        # that would mean a new enum value and a new progress anchor for a
+        # step that finishes inside the perception band's first percent.
+        import qualification
+        clip = qualification.check_container(task.video_path)
+        for warning in clip.warnings:
+            print(f"[qualification] warning: {warning}")
+        if not clip.passed:
+            print("[qualification] container check failed: " + " | ".join(clip.failures))
+        clip.raise_if_failed()
+
         start = STAGE_PROGRESS[TaskStage.PERCEIVING]
         span = PERCEIVE_PROGRESS_END - start
         last = [start]
@@ -842,10 +866,16 @@ def run_pipeline(task_id: str, stop_after: Optional[str] = None):
             db.rollback()
             task = _load_task(db, task_id)
             if task is not None:
-                # The stage where it failed is included in the message, because
-                # set_stage(FAILED) overwrites `stage` itself.
-                failed_at = task.stage.value if task.stage else "unknown"
-                task.fail(f"[{failed_at}] {type(exc).__name__}: {exc}")
+                import qualification
+                if isinstance(exc, qualification.ClipRejected):
+                    # A verdict on the footage, not a bug: the uploader reads
+                    # this message, so it carries no stage or exception type.
+                    task.fail(exc.user_message())
+                else:
+                    # The stage where it failed is included in the message,
+                    # because set_stage(FAILED) overwrites `stage` itself.
+                    failed_at = task.stage.value if task.stage else "unknown"
+                    task.fail(f"[{failed_at}] {type(exc).__name__}: {exc}")
                 db.commit()
         except Exception:
             # A failure here would otherwise replace the real error with a
