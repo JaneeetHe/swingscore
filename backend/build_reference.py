@@ -53,6 +53,7 @@ import numpy as np
 from angles import compute_series, summarise
 from analyzer import extract_landmarks, interpolate_missing, to_angle_frames
 from config import VISIBILITY_GATE
+from qualification import check_container
 
 REFERENCE_PATH = Path("reference") / "forehand.json"
 JOINT_ORDER = ("elbow", "knee", "shoulder", "trunk")
@@ -132,6 +133,24 @@ def main() -> None:
     out_path = Path(args.out)
     if out_path.exists() and not args.force:
         sys.exit(f"{out_path} exists. Re-run with --force (a .bak is kept).")
+
+    # The clip check runs here so known_limitations states its real verdict.
+    # The earlier fixed text said every reference clip had FAILED it, which
+    # was true of the Roger screen recording and false of IMG_7718, and read
+    # literally it invalidated the contact index (DEVLOG design gap 16).
+    clip = check_container(args.video)
+    if clip.passed:
+        clip_limitation = (
+            f"Clip passed the container check: duplicate ratio "
+            f"{clip.duplicate_ratio:.3f}, effective {clip.effective_fps:.1f} "
+            f"fps, so time-derived quantities from it are valid."
+        )
+    else:
+        clip_limitation = (
+            "Clip failed the container check (" + "; ".join(clip.failures) +
+            "). Angles are time-independent and unaffected, but no "
+            "time-derived quantity from this clip is valid."
+        )
 
     frames, meta = extract_landmarks(args.video)
     fps = meta["fps"]
@@ -237,12 +256,12 @@ def main() -> None:
             },
             "known_limitations": [
                 "Single repetition; representativeness unverified.",
-                "Window starts mid-stroke; frames before it are a neutral "
-                "stance, so takeback deviations are advisory and excluded "
-                "from scoring and MPC state.",
-                "Clip failed check_clip.py duplicate-frame detection. Angles "
-                "are time-independent and unaffected, but no time-derived "
-                "quantity from this clip is valid.",
+                # Stated as it is, not as intended: nothing reads
+                # advisory_phases yet (DEVLOG design gap 15).
+                "advisory_phases lists takeback, but no code reads it: DTW "
+                "aligns the whole series and the contact window is placed "
+                "by contact_index alone.",
+                clip_limitation,
                 "README 3.3 'trunk rotation > 45 deg at backswing end' cannot "
                 "be validated: this reference peaks below that.",
             ],

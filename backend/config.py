@@ -522,10 +522,21 @@ CONTACT_ANCHOR_MAX_DRIFT_SECONDS = 0.15
 
 # Noise floor for a contact-window deviation, PER JOINT, in degrees.
 #
+# CURRENT VALUES (Dec 13, 2026): measured by measure_noise_floor.py INSIDE the
+# deployment Docker image, against reference img7718-s0-linux_..._956ced5f,
+# which was itself built in that image. Reference and runtime must come from
+# the same environment: a reference built on Windows and used on Linux gave
+# elbow 2.30, shoulder 5.42, knee 4.04, trunk 2.55, inflated 2-3.5x by the
+# platform difference rather than by anything in the measurement. The
+# Windows-native values before this were 1.75 / 1.88 / 1.58 / 0.71.
+#
+# The reasoning below still holds; its specific numbers are Day 12's, before
+# Day 14's adaptive filter, and are kept as history.
+#
 # The active reference is built from swing 0 of IMG_7718, so swing 0 aligned
 # against it is an IDENTITY test and its deviation should be zero. It is not.
-# Measured (contact window, smoothed extremum, the same path the pipeline
-# takes):
+# Measured on Day 12 (contact window, smoothed extremum, the same path the
+# pipeline takes):
 #
 #     elbow 6.67    shoulder 6.40    knee 1.49    trunk 0.60
 #
@@ -569,17 +580,18 @@ CONTACT_ANCHOR_MAX_DRIFT_SECONDS = 0.15
 # joint on the baseline swing to "noise" instead of relying on the comparison.
 # Adding decimals here would move that one case and not the principle.
 CONTACT_NOISE_FLOOR_DEG = {
-    "elbow": 1.75,
-    "shoulder": 1.88,
-    "knee": 1.58,
-    "trunk": 0.71,
+    "elbow": 1.52,
+    "shoulder": 1.52,
+    "knee": 1.79,
+    "trunk": 0.69,
 }
 
 # Fallback for a joint with no measured floor, e.g. one just added to
 # MPC_STATE_JOINTS. Deliberately the largest measured value rather than the
 # mean: an unmeasured joint should be treated as noisy until shown otherwise,
-# so the report stays silent rather than inventing a fault.
-CONTACT_NOISE_FLOOR_DEFAULT_DEG = 6.67
+# so the report stays silent rather than inventing a fault. Was 6.67, Day 12's
+# elbow floor, left behind when Day 14 re-measured the four joints.
+CONTACT_NOISE_FLOOR_DEFAULT_DEG = 1.79
 
 # --------------------------------------------------------------------------
 # Scoring
@@ -593,10 +605,15 @@ CONTACT_NOISE_FLOOR_DEFAULT_DEG = 6.67
 # DTW distance per degree of joint-angle offset.
 #
 # Measured by injecting faults of known size into the reference and aligning
-# the result against the reference (dtw_alignment.ipynb, Day 11):
+# the result against the reference. Now re-derived by calibrate_dtw_scale.py,
+# which prints a replacement for this block. Current value, Dec 13, 2026, for
+# the Linux-built reference inside the deployment image:
 #
-#     +5 deg elbow  -> 62.83     ratio 12.566
-#     +20 deg elbow -> 253.31    ratio 12.665
+#     +5 deg elbow  -> 61.42     ratio 12.283
+#     +20 deg elbow -> 256.00    ratio 12.800      fitted 12.77
+#
+# The Windows-built reference gave 12.66 (62.83 and 253.31, dtw_alignment
+# notebook, Day 11): this scale barely depends on the platform.
 #
 # The two ratios agree to 0.8%, so the relationship is linear through the
 # origin and a distance can be honestly reported as a number of degrees. The
@@ -607,17 +624,20 @@ CONTACT_NOISE_FLOOR_DEFAULT_DEG = 6.67
 # REFERENCE-SPECIFIC. The scale depends on the reference's length, sample
 # count and joint set, so it must be re-derived whenever the reference
 # changes. It is not a property of DTW.
-DTW_DISTANCE_PER_DEGREE = 12.66
+DTW_DISTANCE_PER_DEGREE = 12.77
 
 # Self-alignment residual: swing 0 aligned against a reference built from
-# swing 0, which should be zero and is not. It is 29.41, or 2.32 deg
+# swing 0, which should be zero and is not. It is 22.11, or 1.73 deg
 # equivalent, because the 160-frame segment is resampled to 200 samples.
+# Measured by calibrate_dtw_scale.py inside the deployment image, Dec 13,
+# 2026. The old 29.41 was Day 11's, before Day 14's adaptive filter brought
+# the residual to about 22 on Windows too, and was never updated.
 #
 # This is the floor for a WHOLE-SWING distance, and is a different quantity
 # from CONTACT_NOISE_FLOOR_DEG above, which is the floor for a single joint
 # inside the contact window. Two distances closer together than this are
 # indistinguishable.
-DTW_NOISE_FLOOR = 29.41
+DTW_NOISE_FLOOR = 22.11
 
 # PRESENTATION CHOICE, not a measurement: the degree-equivalent at which the
 # 0-100 score reaches zero.

@@ -1,0 +1,32 @@
+# Keep the build context small and keep data out of the image.
+
+.git
+**/__pycache__
+**/*.pyc
+
+# Local environments and builds (the image builds its own)
+venv/
+venv_test/
+frontend/node_modules
+frontend/dist
+
+# Runtime data and local scratch: never part of an image
+uploads/
+outputs/
+landmarks/
+docker_data/
+db_backup/
+backend/*.db
+backend/*.db-*
+backend/result*.json
+backend/reference/*.bak
+
+# Footage and notebooks are development material, not runtime
+*.mov
+*.MOV
+*.mp4
+*.avi
+*.mkv
+notebooks/
+
+.env
