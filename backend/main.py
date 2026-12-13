@@ -47,6 +47,7 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
@@ -251,3 +252,43 @@ def get_task_result(task_id: str, db: Session = Depends(get_db)) -> dict:
         )
 
     return task.to_result_dict()
+
+
+# --------------------------------------------------------------------------
+# Frontend
+#
+# Registered LAST, so every /api, /outputs and /health route above wins. The
+# catch-all returns index.html for any other path, because /report/<id> and
+# /progress/<id> are client-side routes: without this, reloading a report page
+# or opening a shared report link would 404. Real files in dist (the favicon,
+# anything Vite copied from public/) are served as themselves.
+# --------------------------------------------------------------------------
+
+FRONTEND_DIST = config.FRONTEND_DIST_DIR
+
+if (FRONTEND_DIST / "index.html").is_file():
+    if (FRONTEND_DIST / "assets").is_dir():
+        app.mount(
+            "/assets",
+            StaticFiles(directory=FRONTEND_DIST / "assets"),
+            name="assets",
+        )
+
+    _DIST_ROOT = FRONTEND_DIST.resolve()
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def frontend(full_path: str) -> FileResponse:
+        # An unknown API path must stay a JSON 404, not turn into a web page
+        # that a client would try to parse.
+        if full_path.startswith(("api/", "outputs/")):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        if full_path:
+            candidate = (_DIST_ROOT / full_path).resolve()
+            # resolve() then a parent check, so "../" cannot reach outside dist.
+            if candidate.is_file() and _DIST_ROOT in candidate.parents:
+                return FileResponse(candidate)
+        return FileResponse(_DIST_ROOT / "index.html")
+else:
+    print(f"[frontend] {FRONTEND_DIST / 'index.html'} not found: serving the "
+          f"API only. Run `npm run build` in frontend/ to serve the site "
+          f"from this process, or use `npm run dev` on port 5173.")

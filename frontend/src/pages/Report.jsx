@@ -162,6 +162,13 @@ export default function Report() {
         </div>
       </section>
 
+      {!isSample && (
+        <p className="note" style={{ marginTop: 16 }}>
+          Bookmark this page. Its address is the only way back to this report,
+          and it is what to send if you want your video or data deleted.
+        </p>
+      )}
+
       <div className="filestrip">
         <span>
           <b>{meta.original_filename ?? "video"}</b>

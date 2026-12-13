@@ -61,10 +61,19 @@ export default function Upload() {
       <section>
         <h1>Upload a swing</h1>
         <p className="prose prose--quiet" style={{ marginTop: 14 }}>
-          One take, filmed side-on, with the whole body in frame. Several
-          strokes in the same clip is fine — they are found and analysed
-          separately.
+          One take with a few forehands in it — each stroke is found and
+          analysed separately. How to film it:
         </p>
+        <ul className="prose prose--quiet" style={{ marginTop: 8, paddingLeft: 20 }}>
+          <li>Phone held sideways, 1080p at 60 fps. Not 4K: it is slower to
+            analyse and soon passes the 100 MB limit.</li>
+          <li>About 45° in front of your hitting side, far enough back that
+            your whole body stays in frame for every swing.</li>
+          <li>Stand still for about 2 seconds before the first swing and after
+            the last.</li>
+          <li>Good light. Upload the original file — not a slow-motion export,
+            a screen recording, or a copy sent through a messaging app.</li>
+        </ul>
 
         <div
           className={`dropzone${over ? " dropzone--over" : ""}`}
@@ -103,6 +112,7 @@ export default function Upload() {
               onChange={(event) => setInviteCode(event.target.value)}
               disabled={sending}
               autoComplete="off"
+              placeholder="From your invite message"
               style={{ display: "block", marginTop: 6, padding: "6px 10px", font: "inherit" }}
             />
           </label>

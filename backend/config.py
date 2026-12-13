@@ -68,6 +68,12 @@ SQLITE_PATH = (
 # into backend/ during the Day 7 repository cleanup; this constant was the
 # known regression left behind by that move.
 POSE_MODEL_PATH = BACKEND_DIR / "pose_landmarker.task"
+
+# The built frontend (`npm run build` in frontend/). main.py serves it from the
+# same origin as the API, so the deployed site is one service with no CORS and
+# overlay videos load from the same origin as the page. Absent (no build yet),
+# the API still runs and the frontend is reached through `npm run dev`.
+FRONTEND_DIST_DIR = BASE_DIR / "frontend" / "dist"
 REFERENCE_FOREHAND_PATH = REFERENCE_DIR / "forehand.json"
 
 

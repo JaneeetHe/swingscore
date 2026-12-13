@@ -28,12 +28,10 @@ export default function SwingSelector({ swings, active, onSelect }) {
             </span>
             <div className="swingtab__score">
               {score.total ?? "—"}
-              <span
-                className="swingtab__level"
-                style={{ marginLeft: 6, fontWeight: 400 }}
-              >
-                {score.level ?? ""}
-              </span>
+              {/* No per-swing level word here. Words like "repeatable" read
+                  as a verdict on consistency, but a swing's score measures
+                  its difference from the reference at contact; the video's
+                  own headline is the consistency number. */}
             </div>
             {score.is_reference_swing && (
               <span className="swingtab__flag">compared against itself</span>
