@@ -27,10 +27,15 @@ async function detail(response, fallback) {
   }
 }
 
-/** POST /api/upload -> { task_id }. 201 on success. */
-export async function uploadVideo(file) {
+/**
+ * POST /api/upload -> { task_id }. 201 on success, 403 for a wrong invite code.
+ * researchConsent is sent as "true"/"false"; the backend's Form(bool) reads both.
+ */
+export async function uploadVideo(file, { inviteCode = "", researchConsent = false } = {}) {
   const form = new FormData();
   form.append("file", file);
+  form.append("invite_code", inviteCode);
+  form.append("research_consent", researchConsent ? "true" : "false");
 
   const response = await fetch(`${BASE}/api/upload`, {
     method: "POST",

@@ -27,6 +27,7 @@ from typing import Any, Optional
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
     Enum,
     Float,
@@ -141,6 +142,19 @@ class Task(Base):
     video_path: Mapped[Optional[str]] = mapped_column(String(512))
     file_size_bytes: Mapped[Optional[int]] = mapped_column(Integer)
 
+    # --- research consent (unchecked by default on the upload form) ---
+    # True: keep the original video and a landmark archive to improve the
+    # analysis. False: delete the original once the analysis ends. The wording
+    # version is stored with the answer, because what someone agreed to is the
+    # text they saw, not whatever the form says later.
+    research_consent: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
+    consent_text_version: Mapped[Optional[str]] = mapped_column(String(32))
+    consent_recorded_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+
     # --- lifecycle ---
     status: Mapped[TaskStatus] = mapped_column(
         _enum_column(TaskStatus), default=TaskStatus.PENDING, index=True, nullable=False
@@ -248,6 +262,7 @@ class Task(Base):
                 # check and the API path can, which is the kind of divergence
                 # that misleads debugging later.
                 "original_filename": self.original_filename,
+                "research_consent": bool(self.research_consent),
                 "fps": self.fps,
                 "frame_count": self.frame_count,
                 "detection_rate": self.detection_rate,

@@ -44,6 +44,12 @@ dist/
 
 # Runtime outputs
 outputs/
+# Landmark archives of consented uploads. This is user data: it must never
+# be committed, on any machine.
+landmarks/
+# Local scratch: run_check.py's last result and database backups
+backend/result.json
+db_backup/
 
 # SQLite WAL sidecars
 *.db-shm

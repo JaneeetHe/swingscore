@@ -120,7 +120,24 @@ def odd_frames_from_seconds(seconds: float, fps: float, minimum: int = 3) -> int
 # --------------------------------------------------------------------------
 
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv"}
-MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB
+# 100 MB: a 1080p60 clip of three swings with idle time either side is well
+# under this, and a beta server with about 1 GB of memory should not be asked
+# to decode anything much larger. Was 200 MB. frontend/src/pages/Upload.jsx
+# mirrors this value so an oversized file is refused before it is sent.
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB
+
+# Invite code for the closed beta. Unset or empty (local development), uploads
+# are not checked. Set on the server, every upload must carry it. Read from the
+# environment, never committed: anyone holding the repository would hold the
+# code.
+INVITE_CODE_ENV = "SWINGSCORE_INVITE_CODE"
+INVITE_CODE = os.getenv(INVITE_CODE_ENV, "").strip()
+
+# Version of the consent wording shown beside the research checkbox. Stored on
+# every task with the answer, so a later change of wording does not silently
+# reinterpret what earlier users agreed to. Bump it whenever that text in
+# frontend/src/pages/Upload.jsx changes.
+CONSENT_TEXT_VERSION = "2026-12-13"
 
 # Measured: 4K60 HEVC from an iPhone runs ~6.7 MB/s, so a 60-second take of
 # 5-8 forehands is ~400 MB and would be rejected by the cap above. Shooting

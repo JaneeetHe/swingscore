@@ -86,6 +86,12 @@ export default function Progress() {
         Six steps, run in order. Each one feeds the next, so the report only
         exists once all of them are through.
       </p>
+      {current === "queued" && (
+        <p className="note" style={{ marginTop: 10 }}>
+          Waiting for another analysis to finish — one video is analysed at a
+          time. This page will start moving on its own.
+        </p>
+      )}
 
       <div className="meter" aria-hidden="true">
         <div className="meter__fill" style={{ width: `${progress}%` }} />

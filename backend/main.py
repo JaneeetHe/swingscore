@@ -29,8 +29,10 @@ os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
 
 # --- 原本 main.py 已有的 import 从这里开始，顺序不变 ---
+import hmac
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import (
@@ -38,6 +40,7 @@ from fastapi import (
     Depends,
     FastAPI,
     File,
+    Form,
     HTTPException,
     Query,
     UploadFile,
@@ -162,6 +165,10 @@ def health() -> dict[str, str]:
 def upload_video(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
+    invite_code: str = Form(""),
+    # Unchecked unless the uploader ticks the box. A form field rather than a
+    # query parameter so it travels with the file in one request.
+    research_consent: bool = Form(False),
     perception_only: bool = Query(
         False,
         description="Stop after the perception stage and mark the task "
@@ -173,6 +180,16 @@ def upload_video(
     db: Session = Depends(get_db),
 ) -> dict[str, str]:
     """Accept a swing video, register an analysis task, and start it."""
+    # Closed beta: checked before anything is written to disk. compare_digest
+    # so the response time does not leak how much of a guess was right.
+    if config.INVITE_CODE and not hmac.compare_digest(
+        invite_code.strip().encode(), config.INVITE_CODE.encode()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="That invite code is not valid.",
+        )
+
     extension = Path(file.filename or "").suffix.lower()
     if extension not in ALLOWED_VIDEO_EXTENSIONS:
         raise HTTPException(
@@ -190,6 +207,9 @@ def upload_video(
         original_filename=file.filename,
         video_path=str(destination),
         file_size_bytes=size,
+        research_consent=bool(research_consent),
+        consent_text_version=config.CONSENT_TEXT_VERSION,
+        consent_recorded_at=datetime.now(timezone.utc),
     )
     db.add(task)
     db.commit()

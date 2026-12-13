@@ -27,7 +27,14 @@ technique. error_analysis["reference_id"] records which reference produced
 each number.
 """
 
+import gzip
+import json
+import os
+import subprocess
+import threading
 import traceback
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 import numpy as np
 import concurrent.futures
@@ -821,7 +828,105 @@ def _write_scores(db, task: Task, swings) -> None:
 # --------------------------------------------------------------------------
 
 
+# One analysis at a time. MediaPipe on a 4K clip plus a full second decode for
+# the overlay is the whole of a small server's memory; two at once is how a
+# beta box gets its process killed mid-analysis and loses both. Uploads are
+# still accepted while one runs: the extra tasks wait here, in stage QUEUED,
+# which the progress page already shows. Not FIFO-guaranteed, which is fine
+# for a handful of beta users.
+_ANALYSIS_LOCK = threading.Lock()
+
+
 def run_pipeline(task_id: str, stop_after: Optional[str] = None):
+    """Entry point for POST /api/upload: _run_pipeline_locked, one at a time."""
+    with _ANALYSIS_LOCK:
+        _run_pipeline_locked(task_id, stop_after)
+
+
+def _git_commit() -> Optional[str]:
+    """The code version an archive was produced by, best effort.
+
+    Railway sets RAILWAY_GIT_COMMIT_SHA; SWINGSCORE_GIT_COMMIT can be set
+    anywhere else. Falls back to asking git, which works in a checkout and not
+    in an image without .git, where it returns None rather than failing.
+    """
+    for name in ("SWINGSCORE_GIT_COMMIT", "RAILWAY_GIT_COMMIT_SHA"):
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent,
+            capture_output=True, text=True, timeout=5,
+        )
+        return out.stdout.strip() or None
+    except Exception:
+        return None
+
+
+def _archive_landmarks(task: Task, raw_frames, meta) -> Optional[Path]:
+    """
+    Write the per-frame landmarks of a consented upload to
+    LANDMARK_DIR/{task_id}.json.gz.
+
+    This is the research dataset, so it records what produced it: code commit,
+    MediaPipe version, reference id, consent wording version. Without those an
+    archive cannot be told apart from one made by a different pipeline, which
+    is the Windows-versus-Linux difference found on Dec 13 in a new place.
+
+    Stores the 3D world landmarks and visibilities after gap interpolation,
+    which is what every later stage consumes. No image data and no 2D pixel
+    positions, so no face. Rounded to 0.1 mm and 1e-4 visibility.
+    """
+    try:
+        from importlib.metadata import version
+        mediapipe_version = version("mediapipe")
+    except Exception:
+        mediapipe_version = None
+    try:
+        import trajectory_aligner
+        reference_id = trajectory_aligner.load_reference_document().get("reference_id")
+    except Exception:
+        reference_id = None
+
+    frames_out = []
+    for f in raw_frames:
+        world = f.get("world")
+        vis = f.get("visibility")
+        frames_out.append({
+            "i": f.get("frame_index"),
+            "t_ms": f.get("timestamp_ms"),
+            "detected": bool(f.get("detected")),
+            "interpolated": bool(f.get("interpolated")),
+            "world": None if world is None
+                     else np.round(np.asarray(world, dtype=float), 4).tolist(),
+            "visibility": None if vis is None
+                          else np.round(np.asarray(vis, dtype=float), 4).tolist(),
+        })
+
+    document = {
+        "task_id": task.id,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "original_filename": task.original_filename,
+        "consent_text_version": task.consent_text_version,
+        "versions": {
+            "git_commit": _git_commit(),
+            "mediapipe": mediapipe_version,
+            "reference_id": reference_id,
+            "pose_model": Path(config.POSE_MODEL_PATH).name,
+        },
+        "meta": meta,
+        "landmark_layout": "MediaPipe pose, 33 landmarks, world metres, hip-centred",
+        "frames": frames_out,
+    }
+    config.LANDMARK_DIR.mkdir(parents=True, exist_ok=True)
+    path = config.LANDMARK_DIR / f"{task.id}.json.gz"
+    with gzip.open(path, "wt", encoding="utf-8") as out:
+        json.dump(document, out, default=float)
+    return path
+
+
+def _run_pipeline_locked(task_id: str, stop_after: Optional[str] = None):
     """
     Full perception -> estimation -> alignment -> control pass for one task.
 
@@ -836,10 +941,16 @@ def run_pipeline(task_id: str, stop_after: Optional[str] = None):
     that away on a known NotImplementedError wastes it.
     """
     db = SessionLocal()
+    # Read once, at the start, so the finally block can act on them even when
+    # the session has been rolled back by a failure.
+    video_path = None
+    keep_original = True
     try:
         task = _load_task(db, task_id)
         if task is None:
             return
+        video_path = task.video_path
+        keep_original = bool(task.research_consent)
 
         # --- Stage 1: perception -------------------------------------------
         _enter(db, task, TaskStage.PERCEIVING)
@@ -876,6 +987,15 @@ def run_pipeline(task_id: str, stop_after: Optional[str] = None):
 
         _enter(db, task, TaskStage.SEGMENTING)
         _write_perception(db, task, meta, segments, peaks, raw_frames)
+
+        # Research archive, consented uploads only. A failure here must not
+        # cost the user their report, so it is logged and the analysis goes on.
+        if task.research_consent:
+            try:
+                path = _archive_landmarks(task, raw_frames, meta)
+                print(f"[consent] landmarks archived to {path}")
+            except Exception:
+                traceback.print_exc()
 
         if stop_after == TaskStage.PERCEIVING.value:
             _enter(db, task, TaskStage.DONE)
@@ -972,3 +1092,13 @@ def run_pipeline(task_id: str, stop_after: Optional[str] = None):
             traceback.print_exc()
     finally:
         db.close()
+        # No research consent: the original video goes as soon as the analysis
+        # ends, whether it succeeded, was rejected or crashed. The overlay
+        # clips are already written by then; they show the uploader's own
+        # stroke back to them and are not part of the research data.
+        if video_path and not keep_original:
+            try:
+                Path(video_path).unlink(missing_ok=True)
+                print(f"[consent] no research consent; deleted {video_path}")
+            except Exception:
+                traceback.print_exc()

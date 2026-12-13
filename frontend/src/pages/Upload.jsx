@@ -8,7 +8,7 @@ import { bytes } from "../lib/format.js";
 // backend enforces both; these exist only so a 200 MB upload is refused before
 // it is sent rather than after.
 const EXTENSIONS = [".mp4", ".mov", ".avi", ".mkv"];
-const MAX_BYTES = 200 * 1024 * 1024;
+const MAX_BYTES = 100 * 1024 * 1024;
 
 function reject(file) {
   const dot = file.name.lastIndexOf(".");
@@ -17,7 +17,7 @@ function reject(file) {
     return `${extension || "That file"} is not a video format this reads. Use ${EXTENSIONS.join(", ")}.`;
   }
   if (file.size > MAX_BYTES) {
-    return `That file is ${bytes(file.size)}. The limit is 200 MB — trim the clip or drop the resolution.`;
+    return `That file is ${bytes(file.size)}. The limit is 100 MB — trim the clip or film at 1080p instead of 4K.`;
   }
   return null;
 }
@@ -27,6 +27,9 @@ export default function Upload() {
   const [error, setError] = useState(null);
   const [sending, setSending] = useState(false);
   const [over, setOver] = useState(false);
+  const [inviteCode, setInviteCode] = useState("");
+  // Unchecked by default, and never pre-ticked: consent has to be given.
+  const [consent, setConsent] = useState(false);
   const input = useRef(null);
   const navigate = useNavigate();
 
@@ -42,7 +45,10 @@ export default function Upload() {
     setSending(true);
     setError(null);
     try {
-      const { task_id } = await uploadVideo(file);
+      const { task_id } = await uploadVideo(file, {
+        inviteCode,
+        researchConsent: consent,
+      });
       navigate(`/progress/${task_id}`);
     } catch (failure) {
       setError(failure.message);
@@ -88,6 +94,35 @@ export default function Upload() {
           ) : (
             <p className="prose">Drop a video here, or choose one.</p>
           )}
+
+          <label style={{ display: "block", marginTop: 4 }}>
+            <span className="note">Invite code</span>
+            <input
+              type="text"
+              value={inviteCode}
+              onChange={(event) => setInviteCode(event.target.value)}
+              disabled={sending}
+              autoComplete="off"
+              style={{ display: "block", marginTop: 6, padding: "6px 10px", font: "inherit" }}
+            />
+          </label>
+
+          {/* If this wording changes, bump config.CONSENT_TEXT_VERSION: the
+              version is stored with every answer. */}
+          <label style={{ display: "flex", gap: 10, alignItems: "flex-start" }}>
+            <input
+              type="checkbox"
+              checked={consent}
+              onChange={(event) => setConsent(event.target.checked)}
+              disabled={sending}
+              style={{ marginTop: 4 }}
+            />
+            <span className="note">
+              Let SwingScore keep this video and the body positions measured
+              from it for up to 12 months, to improve the analysis. Optional:
+              you get the same report either way.
+            </span>
+          </label>
 
           <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
             <button
@@ -146,6 +181,17 @@ export default function Upload() {
             The reference is one recorded stroke, not a definition of correct
             technique. Every number is a distance from that stroke. The report
             repeats this next to each number, because it changes what they mean.
+          </p>
+        </div>
+        <div>
+          <h3>Your video</h3>
+          <p className="note">
+            Without the box ticked, the video is deleted as soon as the
+            analysis finishes; only the report and its short overlay clips
+            remain. With it ticked, the video and the measured body positions
+            (no images) are kept for up to 12 months and used only to improve
+            SwingScore. To have anything deleted, send the address of your
+            report page to the person who invited you.
           </p>
         </div>
         <div>
