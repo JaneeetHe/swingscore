@@ -278,7 +278,20 @@ def build_control_layer(
     suppressed = sorted(unresolvable + withheld)
 
     lines = [item["text"] for item in items]
-    if not items:
+    if anchor.get("reliable") is False:
+        # DEVLOG design gap 14. Every joint was withheld by scorer because the
+        # contact window is in the wrong phase, so the "nothing differed"
+        # sentences below would be false: nothing was measured at all.
+        drift = anchor.get("drift_seconds")
+        where = f" {drift:.1f} s" if drift is not None else ""
+        lines = [
+            f"This swing could not be measured reliably, so no corrections are "
+            f"given for it. The moment the analysis matched to contact is"
+            f"{where} away from where the swing was fastest, which usually "
+            f"means the start or end of the swing was cut off by the video. "
+            f"Leave about 2 seconds before the first swing and after the last."
+        ]
+    elif not items:
         # The old wording blamed the measurement unconditionally. When a joint
         # was withheld by policy that misattributes a reporting decision to the
         # equipment, so the claim is now made only when it is true.

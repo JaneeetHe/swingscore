@@ -357,6 +357,22 @@ def score_swing(
             # threshold that silences them.
             joint["suppression_reason"] = "below_noise_floor"
 
+    # A swing whose contact window landed away from its own contact (DEVLOG
+    # design gap 14, decided in pipeline._check_anchor) has no contact
+    # measurement at all: its window compares two different phases of the
+    # stroke. Every joint is withheld, and the swing gets no score. Forcing
+    # the joints to "noise" as for the baseline swing would be false here, and
+    # leaving the score to the formula would be worse: with every joint
+    # withheld the excess is zero and the swing would score 100.
+    anchor = control_output.get("anchor") or {}
+    contact_unreliable = anchor.get("reliable") is False
+    if contact_unreliable:
+        for joint in joints:
+            joint["verdict"] = "unmeasured"
+            joint["reportable"] = False
+            joint["excess_deg"] = 0.0
+            joint["suppression_reason"] = "contact_not_located"
+
     reportable = [j for j in joints if j["reportable"]]
 
     # L2 over the floor-clearing excesses, matching how the known-fault
@@ -379,15 +395,27 @@ def score_swing(
     # tautology for the swing the reference came from — hence
     # is_reference_swing and the caveat below.
     total = score_from_degrees(contact_degrees, floor_deg=0.0)
+    level = level_for_degrees(contact_degrees)
+    if contact_unreliable:
+        total = None
+        level = None
+        contact_degrees = None
 
     caveats: List[str] = []
-    if is_reference_swing:
+    if contact_unreliable:
+        caveats.append(
+            "This swing could not be measured reliably: the point matched to "
+            "contact is far from where the swing was fastest, which usually "
+            "means the start or end of the swing was cut off by the video. It "
+            "has no score and no corrections."
+        )
+    elif is_reference_swing:
         caveats.append(
             "This is the exact stroke the reference was built from, so its "
             "deviation is a measurement residual rather than a difference in "
             "movement."
         )
-    if not excesses:
+    if not excesses and not contact_unreliable:
         # Wording matters here. The old text said nothing cleared "measurement
         # noise", which is only true when every joint was silenced by the
         # floor. A joint held back by CONTACT_REPORT_MIN_DEG was measured
@@ -421,7 +449,7 @@ def score_swing(
         j["joint"] for j in joints
         if j.get("suppression_reason") == "below_reporting_threshold"
     )
-    if policy_suppressed and not is_reference_swing:
+    if policy_suppressed and not is_reference_swing and not contact_unreliable:
         caveats.append(
             "Measured but not reported, being below the reporting threshold "
             f"for that joint: {', '.join(policy_suppressed)}. This is not a "
@@ -430,7 +458,7 @@ def score_swing(
 
     return {
         "total": total,
-        "level": level_for_degrees(contact_degrees),
+        "level": level,
         "basis": "repeatability",
         "is_reference_swing": bool(is_reference_swing),
         "breakdown": {
@@ -452,6 +480,9 @@ def score_swing(
                                      if j["verdict"] == "sub_threshold"],
             "joints_noise": [j["joint"] for j in joints
                              if j["verdict"] == "noise"],
+            "joints_unmeasured": [j["joint"] for j in joints
+                                  if j["verdict"] == "unmeasured"],
+            "contact_reliable": not contact_unreliable,
         },
         "caveats": caveats,
     }

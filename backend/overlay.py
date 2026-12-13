@@ -551,6 +551,19 @@ def render_swing_overlays(
             length,
         )
 
+        # DEVLOG design gap 14: when the contact window landed away from the
+        # swing's own contact, the alignment path is shifted and every frame's
+        # deviation compares two different phases. The report withholds all
+        # corrections for such a swing, so the video must not colour joints
+        # from the same shifted curve: a joint drawn red here would be one the
+        # report says nothing about, which is the disagreement this module
+        # exists to rule out. Joints are drawn neutral; the contact window and
+        # the fastest-frame mark stay, because their distance apart IS the
+        # evidence of why.
+        contact_unreliable = anchor.get("reliable") is False
+        if contact_unreliable:
+            deviations = {joint: [None] * length for joint in deviations}
+
         # anchor's offsets and peaks are dense indices, so they go through the
         # same map as everything else.
         def to_frame(dense) -> Optional[int]:
@@ -614,6 +627,7 @@ def render_swing_overlays(
             "dtw_distance": swing.get("dtw_distance"),
             "score": swing.get("score") or {},
             "index_mapped": mapped,
+            "contact_unreliable": contact_unreliable,
             "writer": None,
             "codec": None,
             "written": 0,
@@ -706,6 +720,8 @@ def _compose(plan, image, record, index, fps, total_swings):
         hud.append("! this swing IS the reference - compared against itself")
     if not plan["index_mapped"]:
         hud.append("! frame mapping unavailable - marks may be offset")
+    if plan.get("contact_unreliable"):
+        hud.append("! contact not located - no colours, no corrections")
 
     annotated = draw_frame(
         image,

@@ -470,6 +470,68 @@ def _contact_error(error, joints):
     }
 
 
+def _check_anchor(anchor, true_contact_offset, kept_offsets, fps):
+    """
+    Compare where DTW put contact with where the swing says contact was, and
+    record the verdict on `anchor` (DEVLOG design gap 14).
+
+    DTW never sees where contact is; it aligns four angle curves. On a whole
+    swing that works well (within 0.5-3.5 frames on five swings of two clips).
+    On a swing whose takeback is truncated by the clip edge, the path shifts
+    and the window lands in the follow-through: IMG_7704 swing 0 was 46.5
+    frames late and still produced four confident recommendations. The
+    numbers needed to catch that were computed and printed by
+    check_control.py, and nothing acted on them.
+
+    true_contact_offset is the wrist-speed peak relative to the segment start,
+    which is what segments are built around. anchor["user_frame_offsets"] is in
+    DTW's DENSE index space, where frames with an unusable joint have been
+    dropped, so it is mapped back through kept_offsets before comparing.
+    Without that mapping the comparison is only right on clips that drop no
+    frames, which is exactly the kind of fallback that looks correct on the
+    one clip it was tested on.
+
+    Adds to anchor: true_contact_offset, anchor_centre_offset, drift_frames,
+    drift_seconds, max_drift_seconds and `reliable`. `reliable` is False only
+    when the drift was measured and exceeds the limit; when it cannot be
+    measured it is None, and nothing downstream suppresses on None.
+    """
+    anchor["max_drift_seconds"] = float(config.CONTACT_ANCHOR_MAX_DRIFT_SECONDS)
+    offsets = anchor.get("user_frame_offsets")
+    if (anchor.get("anchor") != "contact" or not offsets
+            or true_contact_offset is None or not fps):
+        anchor["reliable"] = None
+        return anchor
+
+    lo, hi = int(offsets[0]), int(offsets[1])
+    if kept_offsets:
+        if not (0 <= lo < len(kept_offsets) and 0 <= hi < len(kept_offsets)):
+            anchor["reliable"] = None
+            anchor["unreliable_reason"] = (
+                "anchor window outside the kept-frame mapping"
+            )
+            return anchor
+        lo, hi = int(kept_offsets[lo]), int(kept_offsets[hi])
+
+    centre = (lo + hi) / 2.0
+    drift_frames = abs(centre - float(true_contact_offset))
+    drift_seconds = drift_frames / float(fps)
+    anchor["true_contact_offset"] = int(true_contact_offset)
+    anchor["anchor_centre_offset"] = centre
+    anchor["drift_frames"] = drift_frames
+    anchor["drift_seconds"] = drift_seconds
+    anchor["reliable"] = bool(
+        drift_seconds <= config.CONTACT_ANCHOR_MAX_DRIFT_SECONDS
+    )
+    if not anchor["reliable"]:
+        anchor["unreliable_reason"] = (
+            f"the aligned contact window sits {drift_seconds:.2f} s from the "
+            f"swing's own contact (limit "
+            f"{config.CONTACT_ANCHOR_MAX_DRIFT_SECONDS:.2f} s)"
+        )
+    return anchor
+
+
 def _floor_for(joint: str) -> float:
     """Measured identity residual for a joint, or the conservative default."""
     if isinstance(CONTACT_NOISE_FLOOR_DEG, dict):
@@ -478,7 +540,8 @@ def _floor_for(joint: str) -> float:
     return float(CONTACT_NOISE_FLOOR_DEG)
 
 
-def _stage_controlling(error_analyses, fps, side="right"):
+def _stage_controlling(error_analyses, fps, side="right",
+                       true_contact_offsets=None, kept_offsets=None):
     """
     MPC correction target generation, one solve per swing.
 
@@ -491,6 +554,11 @@ def _stage_controlling(error_analyses, fps, side="right"):
     not use it, so that flipping dt_in_dynamics=True to reproduce pre-design-
     gap-10 numbers needs no change at this call site.
 
+    true_contact_offsets / kept_offsets: per swing, in the same order, for the
+    contact-anchor drift check (_check_anchor). Optional so the debug scripts
+    that call this stage directly keep working; without them the drift is
+    recorded as unmeasured and nothing is suppressed.
+
     Returns: list of control output dicts, one per swing, in the same order
     as error_analyses.
     """
@@ -498,8 +566,14 @@ def _stage_controlling(error_analyses, fps, side="right"):
 
     mpc = mpc_controller.SwingMPC(dt=1.0 / fps if fps else 1.0 / 30)
     outputs = []
-    for error in error_analyses:
+    for index, error in enumerate(error_analyses):
         current_error, anchor = _contact_error(error, mpc.joints)
+        _check_anchor(
+            anchor,
+            true_contact_offsets[index] if true_contact_offsets else None,
+            kept_offsets[index] if kept_offsets else None,
+            fps,
+        )
 
         # A joint in MPC_STATE_JOINTS that DTW excluded (joints_excluded —
         # e.g. missing from the reference series) defaults to zero error
@@ -819,7 +893,21 @@ def run_pipeline(task_id: str, stop_after: Optional[str] = None):
 
         # --- Stage 4: control planning -------------------------------------
         _enter(db, task, TaskStage.CONTROLLING)
-        control_outputs = _stage_controlling(error_analyses, meta["fps"])
+        # The swing's own contact, relative to its segment start: segments
+        # are built around the wrist-speed peak. Passed in so the control
+        # stage can check where DTW put contact against it (gap 14).
+        true_contact_offsets = []
+        for segment in segments:
+            peak = _peak_for(segment, peaks)
+            true_contact_offsets.append(
+                None if peak is None else peak - segment[0]
+            )
+        control_outputs = _stage_controlling(
+            error_analyses,
+            meta["fps"],
+            true_contact_offsets=true_contact_offsets,
+            kept_offsets=[s.get("kept_frame_offsets") for s in state_estimations],
+        )
 
         # --- Assemble ------------------------------------------------------
         swings = (

@@ -480,6 +480,23 @@ CONTACT_WINDOW_FRACTION = 0.025
 # the contact peak is real structure roughly 5-6 steps wide.
 CONTACT_SMOOTHING_STEPS = 3
 
+# Largest gap, in SECONDS, allowed between where DTW placed contact and where
+# the swing's own wrist-speed peak says contact was (DEVLOG design gap 14).
+# Beyond it the swing gets no corrections and no score: its contact window
+# compares two different phases of the stroke, so every number drawn from it
+# is confidently wrong.
+#
+# Measured: IMG_7718's three swings drift 0.5 / 2.5 / 3.0 frames, IMG_7704's
+# swings 1 and 2 drift 3.5 / 2.0 frames, all under 0.06 s at 57.5-60 fps.
+# IMG_7704 swing 0, whose takeback was cut off by the start of the clip,
+# drifts 46.5 frames (0.81 s) and still published four recommendations.
+# 0.15 s sits about 2.5x above the worst good swing and 5x below the bad one,
+# and is close to the full width of the contact window (+/-5 samples, about
+# 0.18 s), so a drift beyond it means the window no longer contains contact.
+# Five good swings and one bad one on a single player: a starting value, to
+# be re-read once beta uploads add more swings on either side of it.
+CONTACT_ANCHOR_MAX_DRIFT_SECONDS = 0.15
+
 # Noise floor for a contact-window deviation, PER JOINT, in degrees.
 #
 # The active reference is built from swing 0 of IMG_7718, so swing 0 aligned
