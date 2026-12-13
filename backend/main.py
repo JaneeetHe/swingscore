@@ -59,7 +59,7 @@ from config import (
     STAGE_PERCEIVING,
     UPLOAD_DIR,
 )
-from database import get_db, init_db
+from database import SessionLocal, get_db, init_db
 from models import Task, TaskStatus
 from pipeline import run_pipeline
 
@@ -91,7 +91,51 @@ async def lifespan(app: FastAPI):
     # The application must therefore ask for them explicitly.
     config.ensure_directories()
     init_db()
+    recovered = _fail_interrupted_tasks()
+    if recovered:
+        print(f"[startup] marked {recovered} interrupted task(s) as failed")
     yield
+
+
+INTERRUPTED_MESSAGE = (
+    "The server restarted while this video was being analysed, so the "
+    "analysis did not finish. Please upload the video again."
+)
+
+
+def _fail_interrupted_tasks() -> int:
+    """Fail every task a previous process left unfinished.
+
+    Analyses run in this process (BackgroundTasks), so when the process dies
+    (a redeploy, or the platform killing it for memory, as happened on the
+    first Railway upload) the task row stays at "processing" forever and its
+    page shows a frozen progress bar. At startup no analysis can be running
+    yet, so anything still pending or processing is an orphan. This is only
+    true while there is ONE process: a second worker starting up would fail
+    the first worker's live tasks, which is one more reason the Dockerfile
+    runs a single uvicorn process.
+
+    Originals of non-consented uploads are deleted here too, because the
+    pipeline's own cleanup never ran for them.
+    """
+    db = SessionLocal()
+    try:
+        stale = (
+            db.query(Task)
+            .filter(Task.status.in_([TaskStatus.PENDING, TaskStatus.PROCESSING]))
+            .all()
+        )
+        for task in stale:
+            task.fail(INTERRUPTED_MESSAGE)
+            if task.video_path and not task.research_consent:
+                try:
+                    Path(task.video_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        db.commit()
+        return len(stale)
+    finally:
+        db.close()
 
 
 app = FastAPI(

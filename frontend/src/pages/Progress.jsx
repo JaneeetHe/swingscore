@@ -5,12 +5,15 @@ import { getTask } from "../api.js";
 import { STAGES } from "../lib/format.js";
 
 const POLL_MS = 1200;
+// While the server is unreachable (restarting, redeploying), poll more slowly.
+const RETRY_MS = 4000;
 
 export default function Progress() {
   const { taskId } = useParams();
   const navigate = useNavigate();
   const [task, setTask] = useState(null);
   const [error, setError] = useState(null);
+  const [reconnecting, setReconnecting] = useState(false);
 
   useEffect(() => {
     let live = true;
@@ -20,6 +23,7 @@ export default function Progress() {
       try {
         const next = await getTask(taskId);
         if (!live) return;
+        setReconnecting(false);
         setTask(next);
 
         if (next.status === "completed") {
@@ -29,7 +33,17 @@ export default function Progress() {
         if (next.status === "failed") return; // stop polling, show the reason
         timer = setTimeout(poll, POLL_MS);
       } catch (failure) {
-        if (live) setError(failure.message);
+        if (!live) return;
+        // Only "this task does not exist" ends the page. Anything else (a
+        // 502 while the server restarts, a dropped connection) is waited out:
+        // the first Railway upload showed "No task" for a task that was
+        // still there, because one failed poll was treated as final.
+        if (failure.status === 404) {
+          setError(failure.message);
+          return;
+        }
+        setReconnecting(true);
+        timer = setTimeout(poll, RETRY_MS);
       }
     }
 
@@ -86,6 +100,12 @@ export default function Progress() {
         Six steps, run in order. Each one feeds the next, so the report only
         exists once all of them are through.
       </p>
+      {reconnecting && (
+        <p className="note" style={{ marginTop: 10 }}>
+          Lost contact with the server — retrying. If it restarted, this page
+          will show what happened as soon as it is back.
+        </p>
+      )}
       {current === "queued" && (
         <p className="note" style={{ marginTop: 10 }}>
           Waiting for another analysis to finish — one video is analysed at a

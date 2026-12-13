@@ -59,10 +59,13 @@ export async function uploadVideo(file, { inviteCode = "", researchConsent = fal
 export async function getTask(taskId) {
   const response = await fetch(`${BASE}/api/task/${taskId}`);
   if (!response.ok) {
-    throw new ApiError(
-      await detail(response, `No task ${taskId}.`),
-      response.status
-    );
+    // Only a 404 means the task does not exist. A 502/503 is the platform
+    // saying the server is restarting, and the caller should keep waiting.
+    const fallback =
+      response.status === 404
+        ? `No task ${taskId}.`
+        : `The server is not responding (${response.status}).`;
+    throw new ApiError(await detail(response, fallback), response.status);
   }
   return response.json();
 }
