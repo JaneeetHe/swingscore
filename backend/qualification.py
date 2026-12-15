@@ -44,6 +44,8 @@ import numpy as np
 from config import (
     DUPLICATE_FRAME_MEAN_ABS_DIFF,
     GATE_MAX_CONTIGUOUS_GAP_SECONDS,
+    GATE_MAX_OUT_OF_RANGE_RATE,
+    GATE_MAX_SATURATED_RATE,
     GATE_MIN_USABLE_RATE,
     GATE_REQUIRED_JOINTS,
     MAX_DUPLICATE_FRAME_RATIO,
@@ -296,12 +298,18 @@ def check_landmarks(
     The Phase 3 admission gate on already-extracted, already-interpolated
     frames.
 
-    Two criteria, and the second is the one that matters. The usable-rate
-    criterion alone passed a clip whose elbow scored 0.795. Its 86 gated
-    frames were not scattered: motion blur peaks when the wrist is fastest,
-    which is contact, so they formed a single 23-frame run that swallowed the
-    contact phase. The gap limit is in seconds so it means the same thing at
-    29 and 60 fps.
+    Four criteria per required joint.
+
+    Usable rate and longest unusable run, and the run is the one that matters.
+    The usable-rate criterion alone passed a clip whose elbow scored 0.795.
+    Its 86 gated frames were not scattered: motion blur peaks when the wrist
+    is fastest, which is contact, so they formed a single 23-frame run that
+    swallowed the contact phase. The gap limit is in seconds so it means the
+    same thing at 29 and 60 fps.
+
+    Saturated rate and out-of-range rate. Those frames count as usable, so the
+    first two criteria are blind to them: without these a clip could pass at
+    100% usable while its angles were geometric artefacts.
     """
     from analyzer import to_angle_frames
     from angles import compute_series, summarise
@@ -349,5 +357,27 @@ def check_landmarks(
             gate.user_reasons.append(
                 f"Your {name} was hidden for {run / fps:.1f} s in a row, "
                 f"starting {at / fps:.1f} s into the video."
+            )
+        saturated = report[key]["saturated_rate"]
+        if saturated > GATE_MAX_SATURATED_RATE:
+            gate.failures.append(
+                f"{key}: saturated_rate {saturated:.3f} above "
+                f"{GATE_MAX_SATURATED_RATE} - collinear landmark geometry"
+            )
+            gate.user_reasons.append(
+                f"Your {name} angle could not be measured from this camera "
+                f"position in {100 * saturated:.0f}% of the video."
+            )
+        out_of_range = report[key]["out_of_range_rate"]
+        if out_of_range > GATE_MAX_OUT_OF_RANGE_RATE:
+            gate.failures.append(
+                f"{key}: out_of_range_rate {out_of_range:.3f} above "
+                f"{GATE_MAX_OUT_OF_RANGE_RATE} - anatomically impossible "
+                f"angles, landmarks mis-tracked"
+            )
+            gate.user_reasons.append(
+                f"Your {name} was tracked in impossible positions in "
+                f"{100 * out_of_range:.0f}% of the video, usually because the "
+                f"body was partly out of frame or overlapped by something."
             )
     return gate

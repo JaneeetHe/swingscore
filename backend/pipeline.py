@@ -40,9 +40,8 @@ import numpy as np
 import concurrent.futures
 
 import config
+import scorer
 from config import (
-    CONTACT_NOISE_FLOOR_DEFAULT_DEG,
-    CONTACT_NOISE_FLOOR_DEG,
     CONTACT_SMOOTHING_STEPS,
     CONTACT_WINDOW_FRACTION,
 )
@@ -135,10 +134,9 @@ def _stage_filtering(raw_frames, fps):
     """
     Kalman filter bank: 8 joints x 3 axes (x, y, z) = 24 filters.
 
-    Not 12 as README section 3.1 says — that figure predates the move to
-    pose_world_landmarks, and 18 (6 joints) predates the Day 10 trunk
-    redefinition, which needs left_shoulder and left_hip tracked as well. The
-    three axes must not share noise parameters; R on z is higher than on x
+    Earlier counts (12, then 18) predate the move to pose_world_landmarks and
+    the Day 10 trunk redefinition, which needs left_shoulder and left_hip
+    tracked as well. The three axes must not share noise parameters; R on z is higher than on x
     and y.
 
     Returns: (filtered_frames, rmse)
@@ -387,13 +385,12 @@ def _contact_error(error, joints):
     peak has width — the smoothed value retains 82-88% of the raw extremum on
     all three swings, where a one-step artefact would drop to about a third.
 
-    NOISE FLOOR, which the caller must not forget. The active reference is
-    built from swing 0 of this same clip, so swing 0's deviation against it is
-    an identity residual and should be zero. It is not: it reads about 7-8 deg
-    at elbow and shoulder, peaking at the same place as the other two swings.
-    That is the cost of resampling a 160-frame segment to 200 samples, and it
-    concentrates where the angle changes fastest, which is just after contact.
-    So roughly 7-8 deg is the per-joint floor at contact on this footage, and a
+    NOISE FLOOR, which the caller must not forget. The reference's own swing,
+    aligned against the reference, should read zero and does not: the residual
+    is the per-joint contact noise floor (config.CONTACT_NOISE_FLOOR_DEG,
+    measured by measure_noise_floor.py in the deployment image; about 0.7-1.8
+    deg since Day 16, and 7-8 deg before Day 14's adaptive filter). It
+    concentrates where the angle changes fastest, just after contact, and a
     deviation below it says nothing. Reported alongside the value rather than
     silently thresholded, because the floor is a property of THIS reference and
     would have to be re-measured for another one.
@@ -539,14 +536,6 @@ def _check_anchor(anchor, true_contact_offset, kept_offsets, fps):
     return anchor
 
 
-def _floor_for(joint: str) -> float:
-    """Measured identity residual for a joint, or the conservative default."""
-    if isinstance(CONTACT_NOISE_FLOOR_DEG, dict):
-        return float(CONTACT_NOISE_FLOOR_DEG.get(
-            joint, CONTACT_NOISE_FLOOR_DEFAULT_DEG))
-    return float(CONTACT_NOISE_FLOOR_DEG)
-
-
 def _stage_controlling(error_analyses, fps, side="right",
                        true_contact_offsets=None, kept_offsets=None):
     """
@@ -610,15 +599,13 @@ def _stage_controlling(error_analyses, fps, side="right",
                     # its SIGN is informative (design gap 9). The report must
                     # present direction only for these.
                     "saturated": plan["saturated"][joint],
-                    # The identity-swing residual for this joint. Carried into
-                    # the result rather than applied as a filter here: the
-                    # report needs to distinguish "no fault" from "a fault too
-                    # small to distinguish from noise", and a value silently
-                    # zeroed at this layer cannot say which it was.
-                    "noise_floor": _floor_for(joint),
-                    "above_noise_floor": bool(
-                        abs(current_error[joint]) > _floor_for(joint)
-                    ),
+                    # The identity-swing residual for this joint AT THE TIME
+                    # OF ANALYSIS. Stored as a snapshot because the report is
+                    # derived at read time: scorer.classify_joint reads this
+                    # value, so a later recalibration does not silently
+                    # re-judge old results. The significance decision itself
+                    # is made only in scorer.classify_joint, never here.
+                    "noise_floor": scorer.noise_floor_for(joint),
                 }
                 for joint in mpc.joints
             },

@@ -304,10 +304,28 @@ GATE_MAX_CONTIGUOUS_GAP_SECONDS = 0.10
 # is also the joint the analysis is about.
 GATE_REQUIRED_JOINTS = ("elbow", "knee", "shoulder")
 
-# Anatomical plausibility bounds. A value outside these means the landmark
-# triple was degenerate, not that the athlete is unusual.
-ANGLE_VALID_RANGE_DEG = (5.0, 180.0)
-ELBOW_PLAUSIBLE_MIN_DEG = 30.0  # maximum human elbow flexion is ~30-40 deg
+# Geometry-quality limits, per required joint, as a fraction of ALL frames.
+# Both statuses count as "usable" in angles.py (a straight knee really is 180
+# deg), so GATE_MIN_USABLE_RATE cannot see them: a clip could pass at 100%
+# usable while feeding artefact angles into DTW. These close that hole.
+#
+#   saturated     cosine within 1e-6 of +-1 (angle within ~0.08 deg of 0 or
+#                 180). In 2D this was the signature of projection collapse;
+#                 in 3D it should essentially never happen, so a sustained
+#                 rate means the landmark triple has gone collinear.
+#   out of range  outside angles.ANATOMICAL_RANGE (the one range definition;
+#                 the unused ANGLE_VALID_RANGE_DEG / ELBOW_PLAUSIBLE_MIN_DEG
+#                 that used to sit here disagreed with it and were removed
+#                 Day 17). A sustained rate means mis-tracked landmarks.
+#
+# PROVISIONAL values, inherited from the retired angles.PHASE3_GATE. Measured
+# Day 17 on the consented IMG_7718 landmark archive (727 frames, 3D): 0.000
+# saturated and 0.000 out of range on all four joints; the closest any angle
+# came to a bound was 16 deg (knee max 163.7 against 180), so they do not
+# reject the reference footage.
+# Re-check against beta uploads before tightening.
+GATE_MAX_SATURATED_RATE = 0.05
+GATE_MAX_OUT_OF_RANGE_RATE = 0.02
 
 # --------------------------------------------------------------------------
 # State estimation (Kalman filter)
@@ -638,6 +656,13 @@ DTW_DISTANCE_PER_DEGREE = 12.77
 # inside the contact window. Two distances closer together than this are
 # indistinguishable.
 DTW_NOISE_FLOOR = 22.11
+
+# COST LIMIT, not a measurement: above this many swings the pairwise matrix
+# (n^2 / 2 DTW solves) is not computed, and repeatability is reported as
+# skipped for that reason rather than as "needs at least two swings"
+# (DEVLOG design gap 19). trajectory_aligner.pairwise_distances and
+# scorer.score_video both read it, so the cap and its explanation cannot drift.
+PAIRWISE_MAX_SWINGS = 12
 
 # PRESENTATION CHOICE, not a measurement: the degree-equivalent at which the
 # 0-100 score reaches zero.

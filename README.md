@@ -1,583 +1,480 @@
-# SwingScore — Visual-Based Human Motion State Estimation & Closed-Loop Control System
+# SwingScore — Visual Motion State Estimation and Closed-Loop Correction
 
-**Version:** v1.0
-**Project Type:** Personal technical project 
-**Estimated Duration:** 6–8 weeks
-**Core Technologies:** State Estimation (Kalman Filter) · Trajectory Alignment (DTW) · Closed-Loop Control (MPC) · Visual Perception (MediaPipe)
+**Status:** closed beta, deployed on Railway (Dec 2026). Invite code required.
+**Type:** personal technical project
+**Core techniques:** pose perception (MediaPipe) · state estimation (Kalman
+filter) · trajectory alignment (DTW) · constrained control (MPC)
+
+The development log, [DEVLOG.md](DEVLOG.md), is the record of what was decided
+and why. [CODEMAP.md](CODEMAP.md) walks the code file by file.
 
 ---
 
-## 1. Project Overview
+## 1. Overview
 
-### What It Is
+### What it is
 
-A complete **perception → estimation → planning → control** pipeline, using the tennis forehand stroke as the research vehicle.
-
-The user uploads a swing video. The system processes it as follows:
+A complete **perception → estimation → alignment → control** pipeline, using
+the tennis forehand as its subject. A user uploads a video with a few
+forehands in it and gets back, for each stroke, a three-layer report and an
+annotated video clip:
 
 ```
-Video input (perception)
-    ↓
-Joint extraction + Kalman filtering (state estimation)
-    ↓
-Swing segmentation (detect individual strokes)
-    ↓
-DTW trajectory alignment + error modeling (deviation analysis)
-    ↓
-MPC correction target generation (control planning)
-    ↓
-Three-layer structured feedback output + video overlay
+Video upload
+    ↓  qualification       is this clip measurable at all?
+    ↓  perception          MediaPipe pose, 3D world landmarks per frame
+    ↓  landmark gate       are the joints visible enough, long enough?
+    ↓  segmentation        wrist-speed peaks → one window per stroke
+    ↓  state estimation    Kalman filter per joint and axis
+    ↓  alignment           DTW against a reference stroke; contact anchor
+    ↓  control             MPC correction targets at contact
+    ↓  scoring, feedback   significance per joint; three report layers
+    ↓  rendering           one overlay clip per stroke
 ```
 
-The architecture maps directly to the **perception → localization → planning → control** pipeline in autonomous driving — a fully functional end-to-end control system prototype running on real data.
+The architecture maps onto the perception → localization → planning → control
+loop of an autonomous vehicle:
 
-### Why Tennis
-
-- The forehand stroke has a well-defined kinematic structure (backswing → contact → follow-through), making it suitable for reference trajectory modeling
-- Joint trajectory noise is significant, making it an ideal scenario to validate Kalman filter performance
-- Repeated strokes in a single video naturally provide consistency evaluation data
-- Personal interest in tennis provides long-term motivation to iterate
-
-### Mapping to Autonomous Driving
-
-| SwingScore Module | Autonomous Driving Equivalent |
+| SwingScore | Autonomous-driving equivalent |
 |---|---|
-| MediaPipe joint extraction | Perception (LiDAR/Camera object detection) |
-| Kalman filter trajectory smoothing | State estimation (sensor fusion & noise suppression) |
-| Swing segmentation | Object tracking across frames |
-| DTW trajectory alignment | Localization (aligning current state to reference map) |
-| Error curve computation | Lateral/longitudinal tracking error modeling |
-| MPC correction target generation | Trajectory planning & lateral control |
+| MediaPipe joint extraction | Perception (camera / LiDAR detection) |
+| Kalman filtering of joint trajectories | State estimation, sensor fusion |
+| Swing segmentation | Tracking across frames |
+| DTW against a reference stroke | Localization against a reference map |
+| Deviation curves at contact | Lateral / longitudinal tracking error |
+| MPC correction targets | Trajectory planning and lateral control |
+
+### Why tennis
+
+- A forehand has a well-defined structure (takeback → contact → follow-through),
+  so a reference trajectory is meaningful.
+- Joint trajectories from a single phone camera are noisy, which makes state
+  estimation necessary rather than decorative.
+- One take naturally contains several repetitions, so consistency can be
+  measured without any external reference.
+
+### What the numbers mean — and do not
+
+**The reference is one recorded stroke**, the developer's own forehand
+(IMG_7718, swing 0), never validated as correct technique. So:
+
+- The **video score** measures how alike a player's strokes are to one another
+  (pairwise DTW). It does not depend on the reference at all.
+- **Per-stroke scores and corrections** measure difference from the reference
+  stroke at contact. A correction means "this would make the stroke more like
+  the reference", not "this is the correct technique".
+
+Every report says this beside the numbers. Turning this into an objective
+level score needs labelled data from many players, or ball-outcome data
+(speed, depth, consistency); see §11.
 
 ---
 
-## 2. User Experience
+## 2. What a user experiences
 
-### Full Flow
+1. **Invite.** A URL and an invite code. No account, no app; any phone browser.
+2. **Upload.** The page shows the filming protocol: phone sideways, 1080p at
+   60 fps, about 45° in front of the hitting side, whole body in frame, two
+   seconds still before the first and after the last swing, original file
+   only. An unchecked box asks for research consent; the report is the same
+   either way.
+3. **Progress.** Stages advance live. If another analysis is running, the task
+   waits ("one video is analysed at a time"). An unusable clip is rejected in
+   seconds with the reason and how to re-film it. If the server restarts
+   mid-analysis, the page keeps polling and then says the analysis did not
+   finish.
+4. **Report.** A consistency score for the take, then per stroke:
+   - Layer 1 — what the filter did to the measurements;
+   - Layer 2 — where the stroke departs from the reference, as curves;
+   - Layer 3 — corrections at contact, ranked, with a confidence word.
 
-**Step 1 — Upload**
-User uploads a video (single swing or multiple swings in one take). No technical knowledge required.
-
-**Step 2 — Processing (progress page)**
-Real-time progress across four stages:
-- `perceiving` → MediaPipe extracting joints frame by frame
-- `filtering` → Kalman filter smoothing trajectories
-- `aligning` → DTW aligning user trajectory to reference
-- `controlling` → MPC computing correction targets
-
-**Step 3 — Report (three-layer feedback)**
-
-- Layer 1 (state): raw vs filtered joint trajectory, low-confidence frame markers
-- Layer 2 (error): DTW deviation curve per joint, phase-annotated, peak deviation highlighted
-- Layer 3 (control): MPC correction targets sorted by priority, specific angle values
-
-**Step 4 — Annotated video**
-User downloads the original video with overlaid skeleton, joint angles, phase labels, and color-coded deviation (green = good, yellow = minor deviation, red = needs correction).
-
-### Multi-Swing Support
-
-A single uploaded video may contain multiple strokes. The system automatically segments them:
-
-1. Compute per-frame wrist velocity from filtered joint coordinates
-2. Detect velocity peaks (each peak = one swing)
-3. Extract a time window around each peak (−30 frames to +50 frames)
-4. Analyze each swing independently
-
-The report supports switching between swings ("Swing 1 / 2 / 3") and includes a **consistency score** — the mean DTW distance across all swings, measuring stroke repeatability.
+   A stroke whose contact could not be located gets no score and no advice,
+   and says so. The page asks the user to bookmark it: there are no accounts,
+   so the link is the only way back.
+5. **Overlay.** A short clip per stroke: skeleton, joint angles, and joints
+   coloured by the same significance ladder as Layer 3 — a joint drawn red is
+   one the report lists.
+6. **Afterwards.** Without consent the original video is deleted when the
+   analysis ends. With consent, the video and a landmark archive (no images)
+   are kept for up to 12 months to improve the analysis.
 
 ---
 
-## 3. Technical Design
+## 3. Technical design
 
-### 3.1 State Estimation: Kalman Filter
+### 3.1 Qualification (`qualification.py`)
 
-Raw joint coordinates from MediaPipe exhibit frame-to-frame jitter. Using them directly for angle computation introduces significant noise. This project runs an independent Kalman filter on the (x, y) coordinates of each joint.
+Two checks, at two points, sharing one implementation with the command-line
+scripts `check_clip.py` and `check_gate.py`:
 
-**State model:**
+- **Container check, before MediaPipe.** Frame rate ≥ 24 fps, duration ≥ 2 s,
+  landscape, and duplicated frames ≤ 5% (mean absolute difference of
+  consecutive frames at 0.3x scale below 0.6). Duplicates catch slow-motion
+  exports, screen recordings and messaging-app copies, which report a
+  plausible fps while carrying far fewer unique moments — fatal to anything
+  time-derived. Streams the video, so memory does not grow with clip length.
+- **Landmark gate, after extraction.** For elbow, knee and shoulder: at least
+  85% usable frames and no unusable run longer than 0.10 s. The run length is
+  the criterion that matters: occlusion clusters at contact, where the wrist
+  is fastest. Saturated angles (≤ 5% of frames) and anatomically impossible
+  ones (≤ 2%) are limited separately, because both count as usable and would
+  otherwise reach DTW unchecked.
+
+A failing clip ends the task as `failed` with plain-language reasons.
+
+### 3.2 Perception (`analyzer.py`, `angles.py`)
+
+- MediaPipe Pose Landmarker (Tasks API, VIDEO running mode), on frames
+  downscaled to a 1920 px long edge with INTER_AREA.
+- **Angles come from `pose_world_landmarks`** (metric, hip-centred 3D), not
+  the 2D projection. When a limb rotates through the camera axis its 2D
+  projection collapses (forearm to 3% of its median length) while MediaPipe
+  still reports high confidence. Confidence and correctness are independent.
+- Gaps up to 0.10 s are interpolated and flagged; longer gaps are not invented.
+- Four angles: elbow, shoulder and knee as 3D three-point angles; **trunk as
+  the angle between the shoulder line and the hip line** (four points), since
+  rotation is invisible from one side of the body.
+
+### 3.3 Segmentation
+
+Wrist speed from 3D world positions (hip-centred, so footwork does not
+register), trusted frames only, smoothed over 0.17 s. Peaks above
+mean + 1.5σ and at least 1.0 s apart are strokes; each window is 1.00 s before
+and 1.65 s after the peak. Every duration is declared in seconds and converted
+per clip, so 30 and 60 fps footage behave the same.
+
+### 3.4 State estimation: Kalman filter (`kalman_filter.py`)
+
+A constant-velocity filter per joint and axis — 8 joints × 3 axes = 24
+filters — with state `[position, velocity]` and `F = [[1, dt], [0, 1]]`.
+
+- Measurement noise in metres: 0.03 on x and y, 0.06 on z (MediaPipe's
+  weakest axis; derived from bone-length variation).
+- Process noise from an acceleration standard deviation, built from the
+  clip's own `dt`, so it is frame-rate independent.
+- **Speed-adaptive process noise**, 20 → 200 m/s²: with one constant, the
+  filter distrusted measurements exactly where the constant-velocity model
+  breaks — contact — and pushed the elbow angle the same way at every
+  contact. Adaptive noise cut contact disturbance from 2.71° to 1.19°.
+- Only genuine, non-interpolated, visible observations drive an update;
+  everything else is predict-only.
+
+Validation is honest about its limits: there is no ground truth, so an
+"RMSE reduction" cannot be computed. See `notebooks/kalman_filter_report.ipynb`.
+
+### 3.5 Alignment: DTW (`trajectory_aligner.py`)
+
+- Multi-dimensional DTW (`dtaidistance.dtw_ndim`) over the four joint angles,
+  so all joints share one warping path.
+- **Consistency is pairwise**: DTW between every pair of the user's strokes.
+  It needs no reference.
+- **Contact anchor.** The reference's contact sample is located on the
+  warping path, and the deviation at contact is the signed extremum of a
+  3-step moving average over ±2.5% of the reference's samples. A mean over the
+  whole path would cancel phase-dependent faults (−10° early, +16° at contact).
+- **Anchor check.** If the anchored window lands more than 0.15 s from the
+  stroke's own wrist-speed peak — a stroke cut off by the clip edge shifts the
+  whole path — the stroke gets no score and no corrections.
+
+DTW found contact to within 4 frames on five strokes of two clips while
+seeing only four angle curves.
+
+### 3.6 Control: MPC (`mpc_controller.py`)
 
 ```
-State vector: [x, ẋ]ᵀ (position + velocity)
-State transition: x_{k+1} = x_k + ẋ_k · Δt
-Observation model: z_k = x_k + ν, ν ~ N(0, R)
+minimise   Σ_k  e_kᵀ Q e_k + u_kᵀ R u_k
+subject to e_{k+1} = e_k − u_k          (A = I, B = −I)
+           |u_k| ≤ 15°,  |u_k − u_{k−1}| ≤ 5°
 ```
 
-**Implementation:**
+- State: elbow, shoulder, knee and trunk deviation at contact.
+  Q = 2.0 / 1.75 / 1.5 / 1.0, R = 0.1, horizon N = 10, solved with SLSQP.
+- `B = −I` makes `u` a correction **in degrees**, independent of frame rate.
+  (`B = −I·dt` made it a rate, and the same swing produced different advice at
+  30 and 120 fps.)
+- Receding horizon: the first step of the optimal sequence is the
+  recommendation; the rest is the predicted improvement curve.
+- A correction pinned at the bound is reported as a direction only.
 
-```python
-# backend/kalman_filter.py
-import numpy as np
+The human is the actuator and cannot follow per-frame commands, so in v1 the
+MPC output is a training recommendation. §11 describes the two ways it could
+become closed-loop for real.
 
-class JointKalmanFilter:
-    """Kalman filter for 2D coordinates of a single joint"""
+### 3.7 Scoring and feedback (`scorer.py`, `feedback.py`)
 
-    def __init__(self, process_noise=1e-3, measurement_noise=1e-1):
-        self.dt = 1.0
+Each joint's contact deviation is compared with **its own noise floor** —
+the identity residual of the reference's own stroke, 0.7° to 1.8° — because
+floors differ by joint and a single threshold would be wrong in both
+directions at once. Verdicts:
 
-        # State transition matrix
-        self.F = np.array([[1, self.dt],
-                           [0, 1]])
-        # Observation matrix
-        self.H = np.array([[1, 0]])
-        # Process noise covariance
-        self.Q = np.eye(2) * process_noise
-        # Measurement noise covariance
-        self.R = np.array([[measurement_noise]])
-        # Initial state and covariance
-        self.x = np.zeros((2, 1))
-        self.P = np.eye(2)
+| verdict | meaning | reported |
+|---|---|---|
+| noise | below 1.1× its floor | no — cannot be resolved |
+| sub_threshold | resolvable but below the joint's reporting threshold (5° arms, 8° legs and trunk) | no — and the report says it was withheld, not that it was correct |
+| marginal | 1.1–1.5× its floor | yes, hedged |
+| clear | ≥ 1.5× its floor | yes |
+| saturated | correction at the MPC bound | yes, direction only |
 
-    def update(self, measurement):
-        # Predict
-        x_pred = self.F @ self.x
-        P_pred = self.F @ self.P @ self.F.T + self.Q
-        # Update
-        z = np.array([[measurement]])
-        K = P_pred @ self.H.T @ np.linalg.inv(self.H @ P_pred @ self.H.T + self.R)
-        self.x = x_pred + K @ (z - self.H @ x_pred)
-        self.P = (np.eye(2) - K @ self.H) @ P_pred
-        return self.x[0, 0]
-```
+Corrections are filtered by significance first, then sorted by size. All
+wording says "unlike the reference", never "wrong".
 
-**Key parameter:** Q/R ratio controls the trade-off between trusting the model prediction vs the sensor observation. Lower Q/R = stronger smoothing, slower response. Higher Q/R = faster tracking, more noise.
+Scores: DTW distance converts linearly to degrees (12.77 per degree,
+measured by injecting known faults). The video score maps the mean pairwise
+distance to 0–100; a stroke's score maps its significant contact deviation.
 
-**Validation:** Compare joint trajectories before and after filtering, quantify noise suppression via RMSE.
+### 3.8 Overlay (`overlay.py`)
+
+One clip per stroke, not the whole take (most frames belong to no stroke).
+Colour comes from `scorer.classify_joint`, the same ladder as the report, so
+video and report cannot disagree. DTW indices are mapped back to frames
+through `kept_frame_offsets`. Clips are re-encoded with ffmpeg to H.264 /
+yuv420p so they play in a phone browser.
 
 ---
 
-### 3.2 Swing Segmentation
+## 4. Reference and calibration
 
-Detects individual strokes within a video by tracking wrist velocity peaks.
+The reference (`backend/reference/forehand.json`) is 200 samples of the four
+joint angles, resampled separately before and after contact so that contact
+falls exactly on sample 75. Its `reference_id` hashes the joint series, so
+every result records exactly which reference produced it.
 
-```python
-# inside backend/analyzer.py
-def detect_swings(filtered_frames, fps, pre_frames=30, post_frames=50):
-    """
-    Detect individual swing segments from wrist velocity peaks.
-    Returns list of (start_frame, end_frame) tuples.
-    """
-    wrist_positions = np.array([
-        [f['right_wrist'][0], f['right_wrist'][1]]
-        for f in filtered_frames
-    ])
-    # Frame-to-frame velocity
-    velocity = np.linalg.norm(np.diff(wrist_positions, axis=0), axis=1)
-    velocity = np.convolve(velocity, np.ones(5)/5, mode='same')  # smooth
+**Calibrated constants** (in `config.py`, Dec 13, 2026, inside the deployment
+image):
 
-    # Peak detection
-    threshold = np.mean(velocity) + 1.5 * np.std(velocity)
-    peaks = []
-    for i in range(1, len(velocity) - 1):
-        if velocity[i] > threshold and velocity[i] >= velocity[i-1] and velocity[i] >= velocity[i+1]:
-            if not peaks or i - peaks[-1] > fps:  # min 1s between swings
-                peaks.append(i)
+| constant | value | how to re-derive |
+|---|---|---|
+| `CONTACT_NOISE_FLOOR_DEG` | elbow 1.52, shoulder 1.52, knee 1.79, trunk 0.69 | `measure_noise_floor.py` |
+| `DTW_DISTANCE_PER_DEGREE` | 12.77 | `calibrate_dtw_scale.py` |
+| `DTW_NOISE_FLOOR` | 22.11 (1.73° equivalent) | `calibrate_dtw_scale.py` |
 
-    segments = []
-    for peak in peaks:
-        start = max(0, peak - pre_frames)
-        end = min(len(filtered_frames) - 1, peak + post_frames)
-        segments.append((start, end))
+**Build and calibrate inside the deployment image, never on a workstation.**
+The same pinned packages on Windows and Linux produce different landmarks: a
+Windows-built reference measured itself at 49.6 on Linux instead of 22, and
+inflated the contact floors 2–3.5×. To rebuild after changing the reference,
+the filter or the image:
 
-    return segments
+```powershell
+docker build -t swingscore .
+docker run --rm -v "${PWD}:/work" -v "${PWD}\backend:/app/backend" swingscore sh -c "python build_reference.py --video /work/IMG_7718.mov --contact 154 --start 94 --end 253 --samples 200 --label img7718-s0-linux --force && python measure_noise_floor.py --video /work/IMG_7718.mov && python calibrate_dtw_scale.py --video /work/IMG_7718.mov"
 ```
+
+Paste the printed blocks into `config.py`, rebuild the image and re-run the
+regression (`run_check.py` against the container).
 
 ---
 
-### 3.3 Trajectory Alignment: DTW
+## 5. Architecture
 
-Different players and different swings have different timing rhythms — direct frame-by-frame comparison is not valid. **Dynamic Time Warping (DTW)** aligns the user trajectory to the reference trajectory and computes deviations along the optimal alignment path.
+| Layer | Technology |
+|---|---|
+| Frontend | React 18 + Vite, Recharts |
+| Backend | Python 3.11, FastAPI, background tasks in-process |
+| Perception | MediaPipe 1.0.0 (Tasks API), OpenCV 5 (contrib) |
+| Estimation, alignment, control | NumPy, SciPy (SLSQP), dtaidistance |
+| Storage | SQLite (WAL) via SQLAlchemy, files on disk |
+| Video | ffmpeg for browser-safe overlays |
+| Deployment | One Docker image on Railway, volume at `/data` |
 
-**Reference trajectory:** Joint angle sequences extracted from expert instructional video, stored as JSON in `backend/reference/forehand.json`. Defined by biomechanical constraints (elbow 130–150° at contact, trunk rotation > 45° at backswing end, knee 120–140° throughout).
+The built frontend is served by FastAPI from the same origin as the API: no
+CORS, and overlay videos load same-origin. One uvicorn process: the analysis
+lock and the startup recovery of interrupted tasks both assume it.
 
-```python
-# backend/trajectory_aligner.py
-from dtaidistance import dtw_ndim
-import numpy as np
-
-def align_trajectories(user_traj, reference_traj):
-    """
-    user_traj: (T1, D) user joint angle time series
-    reference_traj: (T2, D) reference joint angle time series
-    Returns: deviation array, alignment path, DTW distance
-    """
-    distance, paths = dtw_ndim.warping_paths(
-        user_traj.astype(np.double),
-        reference_traj.astype(np.double)
-    )
-    best_path = dtw_ndim.best_path(paths)
-
-    deviations = []
-    for i, j in best_path:
-        deviations.append(user_traj[i] - reference_traj[j])
-
-    return np.array(deviations), best_path, distance
-```
-
-**Note on "correct" reference:** The reference is not "copy Federer exactly." It encodes biomechanical efficiency constraints — joint angle ranges validated in sports science literature. Deviations within acceptable ranges are not flagged.
-
----
-
-### 3.4 Closed-Loop Control: MPC
-
-Using the deviation computed by DTW, **Model Predictive Control (MPC)** computes the optimal correction target sequence over a prediction horizon.
-
-**Problem formulation:**
-
-```
-Minimize: Σ [||e_k||²_Q + ||Δu_k||²_R]
-Subject to: e_{k+1} = A·e_k + B·u_k
-            |u_k| ≤ 15°   (max correction per step)
-            |Δu_k| ≤ 5°   (max correction rate)
-
-Where:
-  e_k  = current joint angle deviation vector
-  u_k  = correction control input (target angle adjustment)
-  Q, R = state cost and control cost weight matrices
-```
-
-```python
-# backend/mpc_controller.py
-import numpy as np
-from scipy.optimize import minimize
-
-class SwingMPC:
-    """
-    MPC controller for generating swing correction target sequences.
-    Architecture mirrors an autonomous driving lateral controller.
-    """
-
-    def __init__(self, horizon=10, dt=1/30):
-        self.N  = horizon
-        self.dt = dt
-        self.Q  = np.diag([2.0, 1.5, 1.0])  # elbow, knee, trunk
-        self.R  = np.eye(3) * 0.1
-
-    def solve(self, current_error, A, B):
-        """
-        current_error: joint angle deviation at current frame
-        A, B: linearized system matrices (A=I, B=-I*dt for initial version)
-        Returns: first action of optimal control sequence (receding horizon)
-        """
-        n, m = A.shape[0], B.shape[1]
-
-        def cost(u_flat):
-            u_seq = u_flat.reshape(self.N, m)
-            e = current_error.copy()
-            total = 0
-            for k in range(self.N):
-                total += e @ self.Q @ e + u_seq[k] @ self.R @ u_seq[k]
-                e = A @ e + B @ u_seq[k]
-            return total
-
-        u0 = np.zeros(self.N * m)
-        result = minimize(cost, u0, method='SLSQP',
-                          bounds=[(-15, 15)] * (self.N * m))
-
-        optimal_u = result.x.reshape(self.N, m)
-        return optimal_u[0]
-```
-
-**Receding horizon:** Only the first step of the optimal sequence is executed. At the next frame, the full optimization is re-solved with updated state — making the controller robust to model errors.
-
-**Role in this version:** In v1, the MPC output is used to generate the priority-sorted correction targets in Layer 3 of the feedback report — specifically, the "current → target angle" values shown per joint per phase. The controller computes a constrained optimal correction sequence from the DTW deviation vector, and the first step of that sequence becomes the recommended adjustment. This is a post-hoc analysis pass over the recorded video, not real-time control: the system matrices A/B are manually linearized (A = I, B = −I·dt), meaning the error dynamics model assumes deviations decay linearly under correction. This is a simplification acknowledged as a known limitation.
-
-The practical ceiling of this approach is that the human athlete is the actuator, and humans cannot respond to per-frame correction signals. The MPC output is therefore interpreted as a training recommendation rather than a closed-loop command. Its architectural value in v1 is that it completes the perception → estimation → planning → control pipeline with a mathematically grounded planning layer, directly mirroring the lateral controller role in autonomous driving.
-
-**Path to real closed-loop control (v2+):** Two directions would make MPC functionally meaningful rather than architecturally illustrative:
-
-*Direction 1 — Physical actuator integration.* If the user wears a lightweight assistive exoskeleton at the elbow or shoulder joint, MPC outputs can drive motor torque commands in real time during the swing, physically guiding the joint toward the reference trajectory. This is an active research area in sports rehabilitation. The control frequency (~30 Hz from video) is feasible for low-bandwidth joint assistance. The constraint structure of the MPC formulation (bounded correction magnitude, bounded rate of change) maps directly to actuator torque limits and human comfort constraints. A lower-cost variant replaces the exoskeleton with vibrotactile feedback bands: MPC computes the correction direction, and the band pulses to indicate "raise elbow" or "rotate trunk." Round-trip latency under 50 ms is achievable and within human proprioceptive response range.
-
-*Direction 2 — Session-level planning.* Rather than controlling within a single swing at frame timescale, MPC can operate at training-session timescale — one time step per session instead of per frame. The state vector becomes the session-averaged deviation across joints; the control input becomes the emphasis allocation for the next session (which joint to prioritize). The constraint that only one or two joints should be addressed per session models the cognitive load limit of human learners. This requires no hardware: only historical session data stored across training days. MPC at this timescale is fully executable by a human athlete and produces a structured multi-session correction plan rather than a single-frame signal.
-
----
-
-### 3.5 Video Overlay
-
-The original video is annotated and returned to the user with:
-
-- Skeleton overlay (joint dots + bone connections)
-- Joint angle values displayed next to each joint
-- Phase label in top-left corner (backswing / contact / follow-through)
-- Color-coded deviation: green (within range), yellow (minor), red (needs correction)
-- Per-swing DTW distance displayed in corner
-
----
-
-### 3.6 Three-Layer Structured Feedback
-
-**Layer 1 — State layer**
-- Raw vs filtered joint trajectory comparison (Kalman filter effect)
-- Per-frame joint angle curves
-- Low-confidence frame markers (MediaPipe visibility < 0.5)
-
-**Layer 2 — Error layer**
-- DTW alignment visualization: user vs reference, phase-segmented
-- Per-joint deviation curves over time, peak highlighted
-- Consistency score across multiple swings
-
-**Layer 3 — Control layer**
-- MPC correction targets sorted by priority
-- Specific current → target angle for each joint
-- Predicted improvement curve if targets are followed
-
----
-
-## 4. System Architecture
-
-### Tech Stack
-
-| Layer | Technology | Notes |
-|-------|------------|-------|
-| Frontend | React + Vite | Trajectory visualization + interactive report |
-| Backend | Python + FastAPI | Async task processing |
-| Perception | MediaPipe Pose (Tasks API) | Joint extraction, 0.10.35+ |
-| Video processing | OpenCV | Frame extraction + overlay rendering |
-| State estimation | Custom Kalman filter | Trajectory noise suppression |
-| Swing segmentation | Wrist velocity peak detection | Multi-swing support |
-| Trajectory alignment | dtaidistance (DTW) | User vs reference alignment |
-| Control | Custom MPC (scipy SLSQP) | Correction target generation |
-| Visualization | Plotly / Recharts | Trajectory charts, error curves, radar charts |
-| Database | SQLite (dev) / PostgreSQL (prod) | Task state and result storage |
-| Deployment | Vercel (frontend) + Railway (backend) | Free tier, one-click deploy |
-
-### Architecture Diagram
-
-```
-User browser (React)
-    ↕ HTTP / REST API
-Backend service (FastAPI)
-    ├── /api/upload          video upload
-    ├── /api/task/{id}       progress query
-    └── /api/result/{id}     result retrieval
-         ↓
-    Perception module
-    ├── OpenCV (frame extraction)
-    └── MediaPipe Tasks API (joint extraction)
-         ↓
-    State estimation module
-    └── Kalman filter (12 independent filters: 6 joints × x,y)
-         ↓
-    Segmentation module
-    └── Wrist velocity peak detection → swing segments
-         ↓
-    Analysis module (per swing)
-    ├── Joint angle computation (3-point dot product)
-    ├── Swing phase detection (backswing / contact / follow-through)
-    └── DTW trajectory alignment + error modeling
-         ↓
-    Control module
-    └── MPC correction target generation (receding horizon)
-         ↓
-    Output module
-    ├── Video overlay renderer (OpenCV)
-    └── Structured JSON result
-         ↓
-    SQLite database
-    └── Task state + complete analysis results
-```
-
-### Directory Structure
+### Directory structure
 
 ```
 swingscore_v1/
+├── Dockerfile, .dockerignore
 ├── backend/
-│   ├── main.py                  # FastAPI app, API endpoints
-│   ├── analyzer.py              # Perception + segmentation
-│   ├── kalman_filter.py         # State estimation
-│   ├── trajectory_aligner.py   # DTW alignment
-│   ├── mpc_controller.py       # MPC correction targets
-│   ├── scorer.py               # Composite score computation
-│   ├── feedback.py             # Three-layer feedback builder
-│   ├── models.py               # Database models (SQLAlchemy)
-│   ├── reference/
-│   │   └── forehand.json       # Reference trajectory data
-│   └── requirements.txt
-├── frontend/
-│   ├── src/
-│   │   ├── pages/
-│   │   │   ├── Upload.jsx
-│   │   │   ├── Progress.jsx
-│   │   │   └── Report.jsx
-│   │   ├── components/
-│   │   │   ├── TrajectoryChart.jsx
-│   │   │   ├── ErrorCurve.jsx
-│   │   │   ├── CorrectionPanel.jsx
-│   │   │   └── SwingSelector.jsx   # switch between swings
-│   │   └── App.jsx
-│   └── package.json
-├── notebooks/
-│   ├── kalman_validation.ipynb
-│   ├── dtw_alignment.ipynb
-│   └── mpc_simulation.ipynb
-├── DEVLOG.md
-└── README.md
+│   ├── main.py                 FastAPI app: API, invite check, serves the frontend
+│   ├── pipeline.py             stage ordering, lock, consent archive, cleanup
+│   ├── qualification.py        container check and landmark gate
+│   ├── analyzer.py             MediaPipe extraction, interpolation, segmentation
+│   ├── angles.py               3D joint angles and their validity status
+│   ├── kalman_filter.py        24 adaptive Kalman filters
+│   ├── trajectory_aligner.py   DTW, pairwise distances, reference loading
+│   ├── mpc_controller.py       constrained MPC
+│   ├── scorer.py, feedback.py  significance, scores, report wording
+│   ├── overlay.py              per-stroke overlay rendering
+│   ├── models.py, database.py  SQLAlchemy models and engine
+│   ├── config.py               every path and constant
+│   ├── paths.py                cross-platform filename helper
+│   ├── reference/forehand.json the active reference
+│   ├── pose_landmarker.task    the MediaPipe model all calibration used
+│   ├── build_reference.py, measure_noise_floor.py, calibrate_dtw_scale.py
+│   ├── run_check.py            upload a clip to a running server, print the result
+│   ├── check_clip.py, check_gate.py   qualification from the command line
+│   └── diagnose.py, bone_cv.py, probe_*.py, check_*.py, plot_angles.py ...
+│                               diagnostics used during development
+├── frontend/                   Upload, Progress and Report pages
+├── notebooks/                  kalman_filter_report, threshold_calibration
+├── DEVLOG.md, CODEMAP.md
 ```
 
 ---
 
-## 5. API Design
+## 6. API
 
-| Method | Path | Function | Response |
-|--------|------|----------|----------|
-| POST | `/api/upload` | Upload video | `{task_id}` |
-| GET | `/api/task/{task_id}` | Query progress | `{status, progress, stage}` |
-| GET | `/api/result/{task_id}` | Get full results | See structure below |
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/upload` | multipart: `file`, `invite_code`, `research_consent` → `201 {task_id}`; `403` for a wrong code, `413` over 100 MB |
+| GET | `/api/task/{id}` | `{task_id, status, stage, progress, error_message}`; status is `pending`, `processing`, `completed` or `failed` |
+| GET | `/api/result/{id}` | full result when completed; `409` while running, `422` if failed |
+| GET | `/outputs/{file}` | overlay clips |
+| GET | `/health` | liveness |
+| GET | anything else | the frontend (`index.html` for client routes) |
 
-**Result data structure:**
-
-```json
-{
-  "task_id": "uuid",
-  "swing_count": 3,
-  "consistency_score": 87.4,
-  "swings": [
-    {
-      "swing_index": 0,
-      "status_estimation": {
-        "raw_trajectories": {},
-        "filtered_trajectories": {},
-        "kalman_rmse": 0.012
-      },
-      "error_analysis": {
-        "dtw_distance": 142.3,
-        "deviation_curve": [],
-        "max_deviation": {
-          "joint": "right_elbow",
-          "phase": "contact",
-          "value": -27.3
-        }
-      },
-      "control_output": {
-        "mpc_targets": {
-          "contact_elbow":   {"target": 145, "current": 118, "delta": 27},
-          "contact_knee":    {"target": 135, "current": 162, "delta": -27},
-          "backswing_elbow": {"target": 95,  "current": 82,  "delta": 13}
-        },
-        "priority": ["contact_elbow", "contact_knee", "backswing_elbow"],
-        "predicted_improvement": {}
-      },
-      "score": {
-        "total": 68,
-        "level": "intermediate",
-        "breakdown": {}
-      }
-    }
-  ],
-  "overlay_video_url": "/outputs/uuid_overlay.mp4"
-}
-```
+The result shape is `models.Task.to_result_dict` — `summary`, `consistency`,
+`video_meta` (including `research_consent`) and `swings[]`, each with `score`,
+`feedback.{state,error,control}`, `frame_range`, `peak_frame` and its overlay
+URL. `frontend/README.md` lists every field the report binds to.
 
 ---
 
-## 6. Development Phases
+## 7. Running it
 
+### Locally, for development
+
+```powershell
+python -m venv venv
+.\venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+cd frontend; npm install; npm run build; cd ..
+cd backend
+..\venv\Scripts\python.exe -m uvicorn main:app --port 8000     # no --reload
 ```
-Phase 0 (Day 1)      → Environment setup
-Phase 1 (Days 2–5)   → Backend foundation (FastAPI + database)
-Phase 2 (Days 6–10)  → Perception module (MediaPipe + OpenCV + segmentation)
-Phase 3 (Days 11–18) → Core algorithms (Kalman + DTW + MPC) ★
-Phase 4 (Days 19–25) → Frontend (three-layer feedback + swing selector)
-Phase 5 (Days 26–30) → Integration testing
-Phase 6 (Days 31–42) → Deployment + Notebook polish
+
+Open `http://localhost:8000`. For live frontend editing, `npm run dev` serves
+on port 5173 and proxies the API. Numbers from a Windows run will differ from
+production (§4); use the container for anything that is measured.
+
+### In the deployment image
+
+```powershell
+docker build -t swingscore .
+docker run --rm -p 8000:8000 -v "${PWD}\docker_data:/data" swingscore
 ```
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SWINGSCORE_DATA_DIR` | unset locally; `/data` in the image | where uploads, outputs, landmarks and SQLite live |
+| `SWINGSCORE_INVITE_CODE` | unset = no check | closed-beta invite code |
+| `SWINGSCORE_DATABASE_URL` | SQLite under the data dir | override the database |
+| `PORT` | 8000 | set by the platform |
+
+### Deployment (Railway)
+
+Deploy from the GitHub repository (Dockerfile builder), attach a volume at
+`/data`, set `SWINGSCORE_INVITE_CODE`, generate a domain. A 4K analysis peaks
+at about 1.5 GiB, more than the trial plan's 1 GB, so the service runs on
+Hobby. Every push to `main` redeploys; tasks interrupted by a redeploy are
+marked failed at startup.
 
 ---
 
-## 7. Milestones
+## 8. Data and privacy
 
-| Phase | Day | Completion Criteria |
-|-------|-----|---------------------|
-| Environment setup | 1 | Three ✓ checks pass, MediaPipe video test 100% detection |
-| Backend foundation | 5 | curl upload returns task_id |
-| Perception module | 10 | Video outputs per-frame joint data + auto swing segmentation |
-| Kalman filter | 13 | Notebook shows before/after trajectory comparison, RMSE reduction |
-| DTW alignment | 16 | Notebook shows alignment path visualization |
-| MPC controller | 18 | Notebook shows simulation convergence curve |
-| Frontend | 25 | Three-layer report + swing selector renders in browser |
-| Integration test | 30 | End-to-end in browser, 5 videos pass, overlay video downloads |
-| Deployment | 35 | Accessible via public URL |
-| Notebook polish | 42 | Three Notebooks presentable as standalone technical documents |
-
----
-
-## 8. Dependencies
-
-**Python (backend/requirements.txt):**
-
-```
-fastapi==0.104.0
-uvicorn==0.24.0
-python-multipart==0.0.6
-mediapipe==0.10.35
-opencv-python==4.13.0.92
-numpy==2.4.6
-scipy==1.11.0
-dtaidistance==2.4.0
-sqlalchemy==2.0.23
-```
-
-**Frontend (frontend/package.json):**
-
-```json
-{
-  "dependencies": {
-    "react": "^18.2.0",
-    "react-dom": "^18.2.0",
-    "react-router-dom": "^6.18.0",
-    "axios": "^1.5.0",
-    "recharts": "^2.9.0",
-    "plotly.js": "^2.27.0",
-    "react-plotly.js": "^2.6.0"
-  }
-}
-```
+- Without consent: the original upload is deleted when the analysis ends,
+  whether it succeeded, was rejected or crashed. The report and overlay clips
+  remain.
+- With consent: the original and `landmarks/{task_id}.json.gz` are kept —
+  3D landmarks and visibilities, no images — with the code commit, MediaPipe
+  version, reference id and consent wording version. Intended retention is
+  12 months; automatic cleanup is not built yet.
+- Deletion requests go to the person who sent the invite, by report URL.
+- Uploads require an invite code. There is no age confirmation yet; the beta
+  is limited to invited adults.
+- `landmarks/`, `uploads/`, `outputs/` and databases are git-ignored.
 
 ---
 
-## 9. Resume Description
+## 9. Development phases
 
-> **SwingScore — Motion State Estimation & Closed-Loop Control System** | Python · MediaPipe · Kalman Filter · DTW · MPC
+| Phase | Planned | Done | Notes |
+|---|---|---|---|
+| 0 Environment | Day 1 | ✅ | |
+| 1 Backend foundation | Days 2–5 | ✅ | |
+| 2 Perception | Days 6–10 | ✅ | 3D angles; footage qualification |
+| 3 Kalman, DTW, MPC, scoring | Days 11–18 | ✅ | contact anchor; per-joint floors |
+| 4 Frontend and overlay | Days 19–25 | ✅ Sep 14 | |
+| 5 Integration testing | Days 26–30 | partly | two clips, one player — not the five videos planned |
+| 6 Deployment | Days 31–35 | ✅ Dec 13 | closed beta on Railway |
+| Notebook polish | Day 42 | partly | two notebooks remain |
+
+---
+
+## 10. Known limitations
+
+- **One reference stroke, one player.** Every threshold traces back to the
+  developer's own footage; floors are lower bounds for anyone else.
+- **Right-handed forehands only.** Left-handed strokes need mirrored
+  coordinates.
+- **Filming protocol matters.** Segmentation and the gate are validated on
+  few clips; clips cut tight at either end lose strokes.
+- **No accounts or history.** Each upload is an independent report.
+- **One analysis at a time**, and a 4K clip needs about 1.5 GiB of memory.
+- **MPC dynamics are hand-linearised** (A = I, B = −I), not identified from
+  data; its predicted improvement is a property of the model, not a forecast
+  of the athlete.
+- **Platform-specific calibration**: results are reproducible in the
+  deployment image, not across operating systems.
+
+---
+
+## 11. Future work
+
+**Measurement**
+- A reference made of several professional strokes, as a corridor rather than
+  a single curve; needs pose-matched trimming (DEVLOG blocker 2).
+- Width-aware outlier rejection for single-frame landmark dropout.
+- Re-measure every floor on beta users; test-retest reliability.
+
+**An objective level score and player matching**
+- A technique score is an estimate of level at best. Level is better measured
+  from outcomes: labelled data from players of known NTRP/UTR, or ball speed,
+  depth and consistency.
+- For matching players, a results-based rating (Elo / Glicko) with the video
+  score only as a cold-start prior.
+
+**Control**
+- *Session-level MPC*: one time step per training session; the state is the
+  session-averaged deviation, the control input is which joint to emphasise
+  next session, constrained to one or two joints for cognitive load.
+- *Physical actuation*: vibrotactile bands or a light exoskeleton driven by
+  the MPC direction, where the correction bounds map to actuator and comfort
+  limits.
+- System identification of A and B from repeated swings; RL as a successor
+  once the state, action and reward structure is validated with MPC.
+
+**Product**
+- Accounts and history; longitudinal progress; backhand and serve.
+- Alembic migrations before the next schema change.
+
+---
+
+## 12. Resume description
+
+> **SwingScore — motion state estimation and closed-loop correction system**
+> | Python · MediaPipe · Kalman filter · DTW · MPC · FastAPI · React · Docker
 >
-> Designed and implemented a computer vision-based human motion state estimation and closed-loop control system. Applied Kalman filtering to suppress noise in MediaPipe joint trajectories (RMSE reduced by X%), used wrist velocity peak detection to automatically segment individual strokes from multi-swing videos, used DTW for temporal alignment between user and reference trajectories, and used MPC to generate optimal correction target sequences over a prediction horizon. System architecture directly mirrors the perception → estimation → planning → control pipeline in autonomous driving.
+> Built and deployed an end-to-end perception → estimation → alignment →
+> control pipeline for tennis forehands from phone video. Computed joint
+> angles from MediaPipe 3D world landmarks to avoid 2D projection collapse;
+> filtered 24 joint-axis trajectories with speed-adaptive Kalman filters
+> (contact-phase disturbance 2.71° → 1.19°); aligned strokes to a reference
+> with multi-dimensional DTW, which located contact within 4 frames without
+> being told where it was; generated bounded correction targets with an MPC
+> whose output is in degrees and frame-rate independent. Calibrated per-joint
+> noise floors to report only resolvable differences, qualified uploads
+> automatically, and deployed the system as a Dockerised closed beta.
 
 ---
 
-## 10. Known Limitations & Future Work
+## 13. References
 
-### Current limitations
-- System matrices A/B for MPC are manually linearized, not identified from data
-- Reference trajectory is extracted from a single expert video; limited sample diversity
-- Only supports right-handed players; left-handed requires mirroring
-- Swing segmentation relies on wrist velocity threshold; may miss slow or abbreviated strokes
-- Requires reasonable video quality; low-light environments reduce MediaPipe detection rate
-
-### v2 directions
-
-**Control architecture**
-- System identification from real data to replace manual A/B linearization — fit error dynamics from repeated swing pairs to get a data-driven transition model
-- Session-level MPC: change the time step from video frames to training sessions, enabling multi-session correction planning with cognitive load constraints (see Section 3.4)
-- Vibrotactile feedback integration: drive wrist or elbow band actuators from MPC correction direction output, achieving sub-50ms closed-loop latency without exoskeleton hardware
-- Reinforcement learning to replace MPC as the planning layer — RL-based motion correction is an active research direction and a natural successor once the state/action/reward structure is validated with MPC
-
-**Perception and modeling**
-- Extend to backhand and serve motions
-- Reference trajectory as a biomechanical range (confidence interval) rather than a single curve, reducing false positives on stylistically valid deviations
-- Reference trajectory diversity: aggregate from multiple expert sources rather than a single instructional video
-- Left-handed player support via coordinate mirroring
-
-**User-facing**
-- Historical comparison and longitudinal progress curves across sessions
-- Session-level consistency tracking: DTW distance trend over weeks of training
-
----
-
-## 11. References
-
-- MediaPipe Pose Tasks API: https://developers.google.com/mediapipe/solutions/vision/pose_landmarker
-- dtaidistance (DTW library): https://dtaidistance.readthedocs.io
-- FastAPI documentation: https://fastapi.tiangolo.com
-- Kalman Filter Tutorial (Roger Labbe): https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python
-- Model Predictive Control (Camacho & Bordons)
-
----
-
-*SwingScore uses tennis forehand analysis as its application domain. The core objective is to implement a complete perception → state estimation → error modeling → control planning technical loop on real data, with direct architectural correspondence to autonomous driving.*
+- MediaPipe Pose Landmarker: https://developers.google.com/mediapipe/solutions/vision/pose_landmarker
+- dtaidistance: https://dtaidistance.readthedocs.io
+- FastAPI: https://fastapi.tiangolo.com
+- R. Labbe, *Kalman and Bayesian Filters in Python*: https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python
+- E. F. Camacho and C. Bordons, *Model Predictive Control*

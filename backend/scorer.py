@@ -41,6 +41,7 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
+from paths import basename_any
 from config import (
     CONTACT_NOISE_FLOOR_DEFAULT_DEG,
     CONTACT_NOISE_FLOOR_DEG,
@@ -49,6 +50,7 @@ from config import (
     CONTACT_SIGNIFICANCE_RATIO,
     DTW_DISTANCE_PER_DEGREE,
     DTW_NOISE_FLOOR,
+    PAIRWISE_MAX_SWINGS,
     REPEATABILITY_LEVELS,
     SCORE_ZERO_AT_DEG,
 )
@@ -122,16 +124,6 @@ def level_for_degrees(degrees: Optional[float]) -> Optional[str]:
     return REPEATABILITY_LEVELS[-1][1]
 
 
-def _basename(path_like) -> str:
-    """Filename from a path recorded with either platform's separator."""
-    if not path_like:
-        return ""
-    text = str(path_like)
-    for separator in ("\\", "/"):
-        text = text.rsplit(separator, 1)[-1]
-    return text
-
-
 def is_reference_swing(
     error_analysis: Optional[Dict],
     original_filename: Optional[str],
@@ -157,10 +149,10 @@ def is_reference_swing(
     result from a real user.
     """
     error_analysis = error_analysis or {}
-    source = _basename(error_analysis.get("reference_source_video"))
+    source = basename_any(error_analysis.get("reference_source_video"))
     if not source or not original_filename:
         return False
-    if source.lower() != _basename(original_filename).lower():
+    if source.lower() != basename_any(original_filename).lower():
         return False
 
     window = error_analysis.get("reference_window_frames")
@@ -440,21 +432,10 @@ def score_swing(
             "its direction is meaningful but its size is not."
         )
 
-    # A joint whose threshold is high enough that it never publishes is not
-    # "fine" — it is unassessed, and the two are indistinguishable to a reader
-    # who is only shown what was published. knee and trunk currently sit here:
-    # their thresholds are stop-losses for a dropout and an untrustworthy
-    # floor, not judgements that the legs matter less.
-    policy_suppressed = sorted(
-        j["joint"] for j in joints
-        if j.get("suppression_reason") == "below_reporting_threshold"
-    )
-    if policy_suppressed and not is_reference_swing and not contact_unreliable:
-        caveats.append(
-            "Measured but not reported, being below the reporting threshold "
-            f"for that joint: {', '.join(policy_suppressed)}. This is not a "
-            "finding that they were correct."
-        )
+    # The "measured but not reported" sentence for joints withheld by
+    # CONTACT_REPORT_MIN_DEG is NOT added here. feedback.build_control_layer
+    # owns it (control.lines), and emitting it here as well printed it twice
+    # in every report (DEVLOG design gap 22). Scoring decides; feedback words.
 
     return {
         "total": total,
@@ -509,12 +490,25 @@ def score_video(pairwise_values: List[float], swing_count: int) -> Dict:
     """
     values = [float(v) for v in pairwise_values if v is not None]
     if len(values) < 1 or swing_count < 2:
+        # Three different causes, each with its own true sentence. Above the
+        # cap the matrix is deliberately left empty (pairwise_distances), so
+        # "needs at least two swings" would be false there (design gap 19).
+        if swing_count > PAIRWISE_MAX_SWINGS:
+            note = (
+                f"Repeatability is not computed for more than "
+                f"{PAIRWISE_MAX_SWINGS} swings in one video ({swing_count} "
+                f"were found). Upload a shorter clip to get this score."
+            )
+        elif swing_count < 2:
+            note = "Repeatability needs at least two swings."
+        else:
+            note = "Repeatability could not be computed: no two swings could be aligned."
         return {
             "total": None,
             "level": None,
             "basis": "repeatability",
             "pairs": len(values),
-            "note": "Repeatability needs at least two swings.",
+            "note": note,
         }
 
     mean = float(np.mean(values))

@@ -280,31 +280,3 @@ def summarise(series: dict[str, list[AngleSample]]) -> dict[str, dict]:
             "status_counts": counts,
         }
     return report
-
-
-# Thresholds for promoting a clip to Phase 3. Provisional: they encode a guess
-# about what real footage looks like and must be re-checked against the first
-# genuine forehand clip before being trusted.
-PHASE3_GATE = {
-    "min_usable_rate": 0.85,
-    "max_saturated_rate": 0.05,
-    "max_out_of_range_rate": 0.02,
-}
-
-
-def gate_for_phase3(report: dict[str, dict]) -> tuple[bool, list[str]]:
-    """Return (passed, reasons). A clip that fails should not feed DTW."""
-    reasons: list[str] = []
-    for name, r in report.items():
-        if r["usable_rate"] < PHASE3_GATE["min_usable_rate"]:
-            reasons.append(f"{name}: usable_rate {r['usable_rate']:.2f} too low")
-        if r["saturated_rate"] > PHASE3_GATE["max_saturated_rate"]:
-            reasons.append(
-                f"{name}: saturated_rate {r['saturated_rate']:.2f} - collinear geometry"
-            )
-        if r["out_of_range_rate"] > PHASE3_GATE["max_out_of_range_rate"]:
-            reasons.append(
-                f"{name}: out_of_range_rate {r['out_of_range_rate']:.2f} - "
-                "anatomically impossible values"
-            )
-    return (not reasons), reasons

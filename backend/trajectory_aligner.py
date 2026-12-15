@@ -79,7 +79,8 @@ from pathlib import Path
 
 import analyzer
 import angles
-from config import REFERENCE_FOREHAND_PATH
+from paths import basename_any
+from config import PAIRWISE_MAX_SWINGS, REFERENCE_FOREHAND_PATH
 
 
 PLACEHOLDER_WARNING = (
@@ -127,23 +128,6 @@ def load_reference_document(path: Optional[Path] = None) -> Dict[str, Any]:
     return data
 
 
-def _basename(path_like: Any) -> str:
-    """
-    Filename from a path recorded on any platform.
-
-    provenance["source_video"] is written by whichever machine built the
-    reference, so it can carry Windows separators while the reader runs on
-    POSIX or the reverse. pathlib only splits the separator of the platform it
-    is running on, so both are split by hand.
-    """
-    if not path_like:
-        return ""
-    text = str(path_like)
-    for separator in ("\\", "/"):
-        text = text.rsplit(separator, 1)[-1]
-    return text
-
-
 def reference_identity(document: Dict[str, Any]) -> Dict[str, Any]:
     """
     The facts needed to recognise the swing this reference was cut from.
@@ -160,7 +144,7 @@ def reference_identity(document: Dict[str, Any]) -> Dict[str, Any]:
     provenance = document.get("provenance") or {}
     window = provenance.get("window_frames")
     return {
-        "source_video": _basename(provenance.get("source_video")),
+        "source_video": basename_any(provenance.get("source_video")),
         "window_frames": list(window) if window else None,
     }
 
@@ -397,7 +381,7 @@ def align_trajectories(
 def pairwise_distances(
     series_list: Sequence[Dict[str, Sequence[float]]],
     joints: Optional[Sequence[str]] = None,
-    max_swings: int = 12,
+    max_swings: int = PAIRWISE_MAX_SWINGS,
 ) -> List[List[Optional[float]]]:
     """
     DTW distance between every pair of swings in one video.

@@ -24,8 +24,10 @@ __pycache__/
 # uploaded videos
 uploads/
 
-# database files
+# database files (SQLite WAL mode also writes -shm and -wal sidecars)
 *.db
+*.db-shm
+*.db-wal
 # Footage - large binaries, not source
 *.mov
 *.mp4

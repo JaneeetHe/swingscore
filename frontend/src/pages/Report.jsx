@@ -9,25 +9,6 @@ import StateLayer from "../components/StateLayer.jsx";
 import SwingSelector from "../components/SwingSelector.jsx";
 import sampleResult from "../mocks/sampleResult.js";
 
-/*
- * DEVLOG design gap 22: the same withheld-joints sentence is emitted twice,
- * once by scorer.score_swing into score.caveats and once by
- * feedback.build_control_layer into control.lines. Until one of them is
- * removed the report would print it in both places, so the caveat block drops
- * any caveat whose tail matches a control line. The comparison is on the tail
- * rather than the whole string because the two wordings differ in their
- * opening clause.
- */
-function dedupe(caveats, controlLines) {
-  const tails = controlLines.map((line) =>
-    line.toLowerCase().replace(/\s+/g, " ").slice(-48)
-  );
-  return caveats.filter((caveat) => {
-    const tail = caveat.toLowerCase().replace(/\s+/g, " ").slice(-48);
-    return !tails.includes(tail);
-  });
-}
-
 function Layer({ index, title, sub, children }) {
   return (
     <section className="layer">
@@ -114,7 +95,7 @@ export default function Report() {
   const feedback = swing?.feedback ?? {};
   const score = swing?.score ?? {};
   const controlLines = feedback.control?.lines ?? [];
-  const caveats = dedupe(score.caveats ?? [], controlLines);
+  const caveats = score.caveats ?? [];
 
   return (
     <>
