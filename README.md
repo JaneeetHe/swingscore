@@ -272,7 +272,7 @@ regression (`run_check.py` against the container).
 | Backend | Python 3.11, FastAPI, background tasks in-process |
 | Perception | MediaPipe 1.0.0 (Tasks API), OpenCV 5 (contrib) |
 | Estimation, alignment, control | NumPy, SciPy (SLSQP), dtaidistance |
-| Storage | SQLite (WAL) via SQLAlchemy, files on disk |
+| Storage | SQLite (WAL) via SQLAlchemy, schema by Alembic; files on disk |
 | Video | ffmpeg for browser-safe overlays |
 | Deployment | One Docker image on Railway, volume at `/data` |
 
@@ -296,7 +296,8 @@ swingscore_v1/
 │   ├── mpc_controller.py       constrained MPC
 │   ├── scorer.py, feedback.py  significance, scores, report wording
 │   ├── overlay.py              per-stroke overlay rendering
-│   ├── models.py, database.py  SQLAlchemy models and engine
+│   ├── models.py, database.py  SQLAlchemy models, engine, migrate-on-startup
+│   ├── alembic.ini, migrations/ schema migrations (0001 = baseline)
 │   ├── config.py               every path and constant
 │   ├── paths.py                cross-platform filename helper
 │   ├── reference/forehand.json the active reference
@@ -370,6 +371,42 @@ Deploy from the GitHub repository (Dockerfile builder), attach a volume at
 at about 1.5 GiB, more than the trial plan's 1 GB, so the service runs on
 Hobby. Every push to `main` redeploys; tasks interrupted by a redeploy are
 marked failed at startup.
+
+### Changing the database schema
+
+Alembic owns the schema (`backend/migrations/`). On every start the app runs
+any migration the database has not had, so a deploy applies them by itself.
+A database built before Alembic (the production one, and any local one) is
+adopted at revision `0001` on its first start, without touching its tables,
+but only if its schema matches `0001` exactly; otherwise the app refuses to
+start and changes nothing. The log line is
+`[db] adopted existing database at revision 0001`.
+
+To change the schema:
+
+1. Edit `models.py`.
+2. From `backend/`, against a local database that is already at the latest
+   revision (starting the app once does that):
+   ```powershell
+   ..\venv\Scripts\python.exe -m alembic revision --autogenerate -m "add xyz"
+   ```
+3. Read the generated file in `backend/migrations/versions/` before keeping
+   it. Autogenerate sees a renamed column as a drop plus an add (which loses
+   the data), and cannot know how to fill a new non-null column on existing
+   rows; fix both by hand.
+4. `..\venv\Scripts\python.exe -m alembic check` must report no new
+   operations.
+5. Run it on a copy of real data before deploying, e.g. a copy of
+   `docker_data\swingscore.db`:
+   ```powershell
+   $env:SWINGSCORE_DATABASE_URL = "sqlite:///C:/path/to/copy.db"
+   ..\venv\Scripts\python.exe -c "import database; database.init_db()"
+   ```
+6. Keep a copy of the production database before deploying a migration.
+
+On SQLite most column changes rebuild the table. Migrations run with foreign
+keys switched off for that reason: rebuilding `tasks` with them on would
+cascade-delete every swing.
 
 ---
 
@@ -449,7 +486,6 @@ marked failed at startup.
 
 **Product**
 - Accounts and history; longitudinal progress; backhand and serve.
-- Alembic migrations before the next schema change.
 
 ---
 

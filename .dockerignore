@@ -15,6 +15,7 @@ uploads/
 outputs/
 landmarks/
 docker_data/
+docker_test/
 db_backup/
 backend/*.db
 backend/*.db-*

@@ -8,6 +8,7 @@
 # PowerShell's '>' redirect writes.
 
 absl-py==2.5.0
+alembic==1.20.1
 annotated-types==0.8.0
 anyio==3.7.1
 certifi==2026.7.22
@@ -24,6 +25,8 @@ greenlet==3.5.4
 h11==0.16.0
 idna==3.18
 kiwisolver==1.5.0
+Mako==1.4.3
+MarkupSafe==3.0.3
 matplotlib==3.11.1
 mediapipe==1.0.0
 numpy==2.4.6

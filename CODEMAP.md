@@ -107,9 +107,15 @@ FastAPI 应用，四个 API 端点：上传视频并起后台分析（需邀请�
 
 嵌套很深的分析输出整体读写、从不按字段查询，所以存 JSON 列；少数需要排序或查询的值（DTW 距离、RMSE、总分）另外镜像到有类型的列。进度百分比表放在这里，是全项目进度数字的唯一出处。`to_status_dict` / `to_result_dict` 负责把内部字段名翻译成对外格式。
 
-### `database.py` — 数据库连接
+### `database.py` — 数据库连接与迁移
 
-引擎、session 工厂和 FastAPI 依赖注入。默认用数据目录下的 SQLite 文件（WAL 模式；Railway 上在 `/data` 卷里），可用 `SWINGSCORE_DATABASE_URL` 覆盖。SQLite 需要关掉跨线程检查，因为后台任务不在主线程跑。
+引擎、session 工厂和 FastAPI 依赖注入。默认用数据目录下的 SQLite 文件（WAL 模式；Railway 上在 `/data` 卷里），可用 `SWINGSCORE_DATABASE_URL` 覆盖。
+
+表结构归 Alembic 管（`migrations/`），不再用 `create_all`——它只会建缺失的表，改不了已有的表，而生产库里已经有用户数据。`init_db()` 在每次启动时跑完所有未执行的迁移。没有版本记录但已经有表的旧库（`create_all` 建的），只有在建表语句与基线 `0001` 逐字一致时才被打上标记，不一致就拒绝启动、不动任何数据——把一个对不上的库标成「已是最新」，后面每次迁移都会从错误的起点开始，而且不会报错。
+
+### `migrations/` — 表结构迁移
+
+`0001_baseline_schema.py` 是 Alembic 接管时的表结构，部署后不再修改；之后每次改表都是新的一条迁移。`env.py` 从 `database.py` 取引擎，所以命令行、应用和测试不可能指向不同的数据库。SQLite 改列要重建整张表，迁移期间临时关闭外键：`swings.task_id` 是 `ON DELETE CASCADE`，开着外键重建 `tasks` 会把所有挥拍记录连带删掉。SQLite 需要关掉跨线程检查，因为后台任务不在主线程跑。
 
 ### `paths.py` — 跨平台文件名
 

@@ -54,6 +54,7 @@ backend/result.json
 db_backup/
 # Local Docker test data (mounted at /data)
 docker_data/
+docker_test/
 
 # SQLite WAL sidecars
 *.db-shm
