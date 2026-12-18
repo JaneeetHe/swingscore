@@ -76,7 +76,7 @@ what shapes the ramp for large deviations.
 SCOPE
 ------
 SwingMPC plus a standalone rollout (see rollout_demo() and the CLI at the
-bottom). pipeline._stage_controlling consumes solve_plan().
+bottom). swing_analysis.plan_corrections consumes solve_plan().
 """
 
 from typing import Dict, List, Optional, Tuple

@@ -42,6 +42,7 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from paths import basename_any
+from swing_analysis import ContactAnchor
 from config import (
     CONTACT_NOISE_FLOOR_DEFAULT_DEG,
     CONTACT_NOISE_FLOOR_DEG,
@@ -254,6 +255,24 @@ def classify_joint(joint: str, target: Dict) -> Dict:
     report_min = report_min_for(joint)
 
     suppression_reason = None
+    # DEVLOG design gap 17: no deviation could be read for this joint (DTW
+    # excluded it), so its 0.0 means "not measured", not "no deviation".
+    # Checked first: neither the noise test nor saturation means anything
+    # for a number that was never measured.
+    if target.get("excluded"):
+        return {
+            "joint": joint,
+            "deviation_deg": None,
+            "correction_deg": None,
+            "noise_floor_deg": floor,
+            "ratio_to_floor": None,
+            "report_min_deg": report_min,
+            "excess_deg": 0.0,
+            "direction": None,
+            "verdict": "unmeasured",
+            "suppression_reason": "joint_not_aligned",
+            "reportable": False,
+        }
     if target.get("saturated"):
         verdict = "saturated"
     elif ratio <= CONTACT_NOISE_RATIO:
@@ -340,6 +359,8 @@ def score_swing(
     # means anything.
     if is_reference_swing:
         for joint in joints:
+            if joint["suppression_reason"] == "joint_not_aligned":
+                continue  # not measured at all; "noise" would claim it was
             joint["verdict"] = "noise"
             joint["reportable"] = False
             joint["excess_deg"] = 0.0
@@ -350,14 +371,15 @@ def score_swing(
             joint["suppression_reason"] = "below_noise_floor"
 
     # A swing whose contact window landed away from its own contact (DEVLOG
-    # design gap 14, decided in pipeline._check_anchor) has no contact
+    # design gap 14, decided in swing_analysis.check_anchor) has no contact
     # measurement at all: its window compares two different phases of the
     # stroke. Every joint is withheld, and the swing gets no score. Forcing
     # the joints to "noise" as for the baseline swing would be false here, and
     # leaving the score to the formula would be worse: with every joint
     # withheld the excess is zero and the swing would score 100.
-    anchor = control_output.get("anchor") or {}
-    contact_unreliable = anchor.get("reliable") is False
+    contact_unreliable = ContactAnchor.from_dict(
+        control_output.get("anchor")
+    ).unreliable
     if contact_unreliable:
         for joint in joints:
             joint["verdict"] = "unmeasured"
@@ -448,7 +470,9 @@ def score_swing(
             "contact_deviation_deg": contact_degrees,
             "dtw_distance_to_reference": error_analysis.get("dtw_distance"),
             "joints": sorted(
-                joints, key=lambda j: abs(j["deviation_deg"]), reverse=True
+                # An unmeasured joint (deviation None) sorts last.
+                joints, key=lambda j: abs(j["deviation_deg"] or 0.0),
+                reverse=True
             ),
             "joints_clear": [j["joint"] for j in joints
                              if j["verdict"] == "clear"],
@@ -472,6 +496,28 @@ def score_swing(
 # --------------------------------------------------------------------------
 # Per video
 # --------------------------------------------------------------------------
+
+
+def unique_pairwise_distances(rows) -> List[float]:
+    """
+    Every swing-to-swing distance once, from per-swing matrix rows.
+
+    rows: iterable of (swing_index, error_analysis). Each swing stores its own
+    row of the pairwise matrix (error_analysis["pairwise_distances"], keyed by
+    the other swing's index as a string), so each unordered pair appears twice;
+    only the copy held by the lower index is counted. None entries (a pair that
+    could not be aligned) are skipped rather than read as zero.
+
+    The one implementation of this rule. pipeline's consistency score and the
+    two read-time summaries in models.py each used to carry a copy.
+    """
+    values: List[float] = []
+    for index, error_analysis in rows:
+        row = (error_analysis or {}).get("pairwise_distances") or {}
+        for other, distance in row.items():
+            if distance is not None and int(other) > int(index):
+                values.append(float(distance))
+    return values
 
 
 def score_video(pairwise_values: List[float], swing_count: int) -> Dict:
@@ -582,6 +628,8 @@ if __name__ == "__main__":
         print(f"  typicality {breakdown['typicality_deg']:.2f} deg   "
               f"contact deviation {breakdown['contact_deviation_deg']:.2f} deg")
         for joint in breakdown["joints"]:
-            print(f"    {joint['joint']:<9}{joint['deviation_deg']:7.2f} deg"
+            dev = joint['deviation_deg']
+            dev_text = f"{dev:7.2f}" if dev is not None else "    n/a"
+            print(f"    {joint['joint']:<9}{dev_text} deg"
                   f"   floor {joint['noise_floor_deg']:.2f}"
                   f"   {joint['verdict']}")

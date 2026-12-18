@@ -173,7 +173,7 @@ def estimate_lag(frames: List[dict], max_lag: int = 12) -> Optional[int]:
 
     A forward-only Kalman filter is causal, so its estimate trails the true
     motion. The size of that lag is what decides whether contact -- the single
-    instant the whole pipeline reads (_contact_error) -- is being smoothed off
+    instant the whole pipeline reads (swing_analysis.locate_contact) -- is being smoothed off
     its peak. Reported in frames; divide by fps for seconds.
     """
     idx = LANDMARK_INDICES["right_wrist"]
@@ -283,7 +283,7 @@ def report_single(label: str, meta: Dict, res: Dict) -> None:
     if lag is not None:
         print(f"\nFILTER LAG   {lag} frames ({lag / fps * 1000:.0f} ms)")
         print("    A forward-only filter trails the true motion. This is the")
-        print("    number to weigh against contact: _contact_error samples one")
+        print("    number to weigh against contact: swing_analysis.locate_contact samples one")
         print("    instant, and a lag comparable to the contact window moves")
         print("    which instant that is.")
 

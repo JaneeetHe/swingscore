@@ -69,6 +69,7 @@ import numpy as np
 
 import scorer
 from analyzer import analysis_resize, open_video
+from swing_analysis import ContactAnchor
 
 # --------------------------------------------------------------------------
 # Naming
@@ -177,7 +178,7 @@ def deviation_by_frame(
 
     A warping path can visit the same user index several times, so a frame can
     carry several deviation values. The signed extremum is kept, matching
-    `pipeline._signed_extremum` — taking a mean here would smooth the peak the
+    `swing_analysis.signed_extremum` — taking a mean here would smooth the peak the
     report quotes, and the video would then disagree with Layer 2 about how big
     the largest difference was.
 
@@ -560,7 +561,7 @@ def render_swing_overlays(
         # exists to rule out. Joints are drawn neutral; the contact window and
         # the fastest-frame mark stay, because their distance apart IS the
         # evidence of why.
-        contact_unreliable = anchor.get("reliable") is False
+        contact_unreliable = ContactAnchor.from_dict(anchor).unreliable
         if contact_unreliable:
             deviations = {joint: [None] * length for joint in deviations}
 
@@ -583,7 +584,7 @@ def render_swing_overlays(
             if first is not None and last is not None:
                 contact = (first, last)
 
-        # peak_by_joint's VALUES ARE DICTS, not indices: pipeline._contact_error
+        # peak_by_joint's VALUES ARE DICTS, not indices: swing_analysis.locate_contact
         # stores {path_step, user_frame_offset, reference_sample, raw} so the
         # report can show how much of a number came from smoothing. Only
         # user_frame_offset is a position in the dense series. The bare-int

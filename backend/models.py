@@ -292,12 +292,9 @@ class Task(Base):
         import feedback
         import scorer
 
-        pairs: list[float] = []
-        for swing in self.swings:
-            row = (swing.error_analysis or {}).get("pairwise_distances") or {}
-            for other, distance in row.items():
-                if distance is not None and int(other) > swing.swing_index:
-                    pairs.append(float(distance))
+        pairs = scorer.unique_pairwise_distances(
+            (swing.swing_index, swing.error_analysis) for swing in self.swings
+        )
 
         video_score = scorer.score_video(pairs, len(self.swings))
         return feedback.build_summary(video_score, scores)
@@ -336,14 +333,16 @@ class Task(Base):
                 "values": values,
             }
 
-        pairs: list[float] = []
-        matrix: dict[str, dict[str, Any]] = {}
-        for swing in self.swings:
-            row = (swing.error_analysis or {}).get("pairwise_distances") or {}
-            matrix[str(swing.swing_index)] = row
-            for other, distance in row.items():
-                if distance is not None and int(other) > swing.swing_index:
-                    pairs.append(float(distance))
+        import scorer
+
+        matrix: dict[str, dict[str, Any]] = {
+            str(swing.swing_index):
+                (swing.error_analysis or {}).get("pairwise_distances") or {}
+            for swing in self.swings
+        }
+        pairs = scorer.unique_pairwise_distances(
+            (swing.swing_index, swing.error_analysis) for swing in self.swings
+        )
 
         to_reference = [
             s.dtw_distance for s in self.swings if s.dtw_distance is not None

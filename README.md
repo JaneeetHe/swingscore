@@ -288,6 +288,7 @@ swingscore_v1/
 ├── backend/
 │   ├── main.py                 FastAPI app: API, invite check, serves the frontend
 │   ├── pipeline.py             stage ordering, lock, consent archive, cleanup
+│   ├── swing_analysis.py       contact location, anchor check, MPC corrections
 │   ├── qualification.py        container check and landmark gate
 │   ├── analyzer.py             MediaPipe extraction, interpolation, segmentation
 │   ├── angles.py               3D joint angles and their validity status
@@ -295,6 +296,7 @@ swingscore_v1/
 │   ├── trajectory_aligner.py   DTW, pairwise distances, reference loading
 │   ├── mpc_controller.py       constrained MPC
 │   ├── scorer.py, feedback.py  significance, scores, report wording
+│   ├── tests/                  pytest: analysis layer, golden IMG_7718 result
 │   ├── overlay.py              per-stroke overlay rendering
 │   ├── models.py, database.py  SQLAlchemy models, engine, migrate-on-startup
 │   ├── alembic.ini, migrations/ schema migrations (0001 = baseline)
@@ -347,6 +349,24 @@ cd backend
 Open `http://localhost:8000`. For live frontend editing, `npm run dev` serves
 on port 5173 and proxies the API. Numbers from a Windows run will differ from
 production (§4); use the container for anything that is measured.
+
+### Tests
+
+```powershell
+.\venv\Scripts\python.exe -m pip install -r backend\requirements-dev.txt
+cd backend
+..\venv\Scripts\python.exe -m pytest
+```
+
+They cover the pure analysis layer (`swing_analysis`, `scorer`, `feedback`)
+and need no video, MediaPipe or database, so they pass the same on Windows
+and Linux. `test_golden.py` re-runs that layer on the inputs stored in
+`tests/fixtures/img7718_linux_result.json` (IMG_7718, produced in the
+image) and requires the stored anchors, corrections, scores and report text
+back. A change that is meant to move those regenerates the fixture in the
+image: run the regression below and copy its `result.json` over the fixture.
+What MediaPipe produces is platform-dependent and is checked only by that
+image regression.
 
 ### In the deployment image
 

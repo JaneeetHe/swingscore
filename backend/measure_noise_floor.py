@@ -26,7 +26,7 @@ Drives pipeline's stages directly rather than run_pipeline, which needs a
 database task row. Same stages in the same order, so the deviations are the
 ones the real pipeline would produce:
 
-    _stage_perceiving -> _stage_filtering -> _stage_aligning -> _contact_error
+    _stage_perceiving -> _stage_filtering -> _stage_aligning -> swing_analysis.locate_contact
 
 Then reads the contact deviation for the IDENTITY swing — the one the active
 reference was cut from — and reports it per joint. That residual IS the floor.
@@ -59,6 +59,7 @@ import numpy as np
 
 import config
 import pipeline
+import swing_analysis
 import trajectory_aligner
 from config import (
     CONTACT_NOISE_FLOOR_DEG,
@@ -151,7 +152,7 @@ def measure(video_path: str, adaptive: bool | None = None):
               "it was cut from."
         )
 
-    current_error, anchor = pipeline._contact_error(
+    current_error, anchor = swing_analysis.locate_contact(
         error_analyses[idx], list(MPC_STATE_JOINTS)
     )
     return {
@@ -163,7 +164,7 @@ def measure(video_path: str, adaptive: bool | None = None):
         "provenance": prov,
         "deviations": {j: float(current_error.get(j, 0.0))
                        for j in MPC_STATE_JOINTS},
-        "anchor": anchor,
+        "anchor": anchor.to_dict(),
         "n_swings": len(segments),
     }
 

@@ -24,7 +24,7 @@ This script measures two things, both in degrees, neither needing ground truth.
 
   2. CONTACT PERTURBATION
      How many degrees filtering moves each angle at the contact instant. This
-     is the number with teeth. pipeline._contact_error samples a SINGLE instant
+     is the number with teeth. swing_analysis.locate_contact samples a SINGLE instant
      and hands it to MPC, and check_filter.py measured the filter removing 40%
      of peak wrist speed while barely touching the median -- it acts hardest
      exactly where the pipeline reads. Compared against CONTACT_NOISE_FLOOR_DEG
@@ -344,7 +344,7 @@ def report(label: str, meta: Dict, res: Dict) -> None:
 
         print("\n  These peak frames come from analyzer.describe_peaks, so they "
               "are the")
-        print("  instants SEGMENTATION calls contact. pipeline._contact_error "
+        print("  instants SEGMENTATION calls contact. swing_analysis.locate_contact "
               "picks its")
         print("  instant from the DTW path against the reference instead, so "
               "the two")

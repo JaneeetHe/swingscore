@@ -43,6 +43,7 @@ from typing import Dict, List, Optional
 import numpy as np
 
 import scorer
+from swing_analysis import ContactAnchor
 
 
 # --------------------------------------------------------------------------
@@ -275,10 +276,15 @@ def build_control_layer(
     withheld = sorted(j["joint"] for j in joints
                       if not j["reportable"]
                       and _reason(j) == "below_reporting_threshold")
+    # DEVLOG design gap 17: a joint that could not be compared with the
+    # reference at all. Listed separately and NOT folded into `suppressed`,
+    # whose two causes both mean "measured"; this one was never measured.
+    not_aligned = sorted(j["joint"] for j in joints
+                         if _reason(j) == "joint_not_aligned")
     suppressed = sorted(unresolvable + withheld)
 
     lines = [item["text"] for item in items]
-    if anchor.get("reliable") is False:
+    if ContactAnchor.from_dict(anchor).unreliable:
         # DEVLOG design gap 14. Every joint was withheld by scorer because the
         # contact window is in the wrong phase, so the "nothing differed"
         # sentences below would be false: nothing was measured at all.
@@ -321,6 +327,12 @@ def build_control_layer(
             f"Measured but not reported, being below the reporting threshold "
             f"for that joint: {', '.join(withheld)}. That is not a finding "
             f"that they were correct."
+        )
+
+    if not_aligned and not ContactAnchor.from_dict(anchor).unreliable:
+        lines.append(
+            f"Not assessed, because this joint could not be compared with "
+            f"the reference: {', '.join(not_aligned)}."
         )
 
     return {

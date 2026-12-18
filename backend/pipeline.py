@@ -37,14 +37,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 import numpy as np
-import concurrent.futures
 
 import config
 import scorer
-from config import (
-    CONTACT_SMOOTHING_STEPS,
-    CONTACT_WINDOW_FRACTION,
-)
+import swing_analysis
 from database import SessionLocal
 from models import (
     PERCEIVE_PROGRESS_END,
@@ -179,7 +175,7 @@ def _stage_aligning(filtered_frames, segments, side="right"):
     # look like a write that failed.
     reference_id = reference_doc.get("reference_id") or "unversioned"
 
-    # The reference's own contact sample, needed by _stage_controlling to pick
+    # The reference's own contact sample, needed by swing_analysis.plan_corrections to pick
     # the contact-aligned path step rather than averaging the whole path.
     # load_reference_document() is the only place this is available: a bare
     # load_reference() returns just the joint series and dropped these keys,
@@ -283,356 +279,12 @@ def _consistency_score(swings) -> Optional[float]:
     stroke, and returning a number there would imply evidence that does not
     exist.
     """
-    values = []
-    for swing in swings:
-        row = (swing.error_analysis or {}).get("pairwise_distances") or {}
-        for other, distance in row.items():
-            # Each unordered pair appears twice in the matrix; count it once.
-            if distance is not None and int(other) > swing.swing_index:
-                values.append(float(distance))
+    values = scorer.unique_pairwise_distances(
+        (swing.swing_index, swing.error_analysis) for swing in swings
+    )
     if not values:
         return None
     return float(np.mean(values))
-
-
-def _solve_with_timeout(mpc, current_error, timeout_seconds=10.0):
-    """
-    Wall-clock timeout around a single MPC solve.
-
-    Does NOT use ThreadPoolExecutor as a context manager: `with ... as ex:`
-    calls ex.__exit__() -> ex.shutdown(wait=True) on exit, which blocks until
-    the submitted thread finishes — including a thread that is genuinely
-    hung, which defeats the entire point of the timeout. shutdown(wait=False)
-    lets a hung thread leak (harmless: it dies with the process) instead of
-    blocking the caller forever.
-    """
-    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    future = ex.submit(mpc.solve_plan, current_error)
-    try:
-        result = future.result(timeout=timeout_seconds)
-    except concurrent.futures.TimeoutError:
-        ex.shutdown(wait=False)
-        raise TimeoutError(
-            f"MPC solve exceeded {timeout_seconds}s for error={current_error}. "
-            "This should be numerically impossible for a 3-joint, 10-step "
-            "problem (independently verified in isolation) — if this "
-            "fires, it points to an environment-level issue (likely a "
-            "BLAS/threading deadlock specific to running scipy inside a "
-            "background thread) rather than the optimisation itself. "
-            "Check that main.py's single-threaded BLAS env vars are set "
-            "before any other import."
-        )
-    else:
-        ex.shutdown(wait=False)
-        return result
-
-
-# CONTACT_WINDOW_FRACTION and CONTACT_SMOOTHING_STEPS live in config.py, which
-# records how each was chosen from measured curves rather than argued for.
-# They are imported rather than redeclared here: main.py once redeclared
-# UPLOAD_DIR and MAX_UPLOAD_BYTES locally, which made config only nominally the
-# single source of truth, and this is the same mistake one module over.
-
-
-def _smoothed(values):
-    """Moving average, used only to stop a single bad step being crowned."""
-    array = np.asarray(values, dtype=float)
-    if array.size < CONTACT_SMOOTHING_STEPS:
-        return array
-    kernel = np.ones(CONTACT_SMOOTHING_STEPS) / CONTACT_SMOOTHING_STEPS
-    return np.convolve(array, kernel, mode="same")
-
-
-def _signed_extremum(values):
-    """
-    The value furthest from zero, WITH its sign, and its index.
-
-    Signed rather than absolute because the sign is the actionable half: an
-    elbow 16 deg over the reference and one 16 deg under it call for opposite
-    corrections, and MPC consumes a signed error.
-    """
-    array = np.asarray(values, dtype=float)
-    if array.size == 0:
-        return 0.0, None
-    index = int(np.argmax(np.abs(array)))
-    return float(array[index]), index
-
-
-def _contact_error(error, joints):
-    """
-    Deviation per joint at the CONTACT-aligned part of the alignment path.
-
-    README section 3.4 specifies "current_error: joint angle deviation at
-    CURRENT FRAME" — a single instant, and the instant that matters is
-    contact, where README section 3.3's primary constraint (elbow 130-150 deg)
-    and the largest MPC state weight (Q = 2.0, elbow) both live.
-
-    The previous implementation used the mean over the whole aligned path.
-    That is not a smaller version of this — it is a different number, and it
-    destroys the signal. The DTW notebook measured swing 1's elbow deviation
-    as BIPOLAR: about -10 deg early in the stroke and +16 deg at contact. Their
-    mean is near zero, so the controller received ~0.5 deg of error and
-    published ~1.2 deg of correction: not "the swing is good" but "the two
-    halves cancelled". Any phase-dependent fault, which is most real technique
-    faults, is invisible to a path mean.
-
-    Aggregation is the SMOOTHED SIGNED EXTREMUM over the window, not the mean
-    and not the median. Measured on all three swings of IMG_7718: the
-    contact-phase deviation is a 5-6 step peak, not a plateau and not a
-    single-step spike. A median over the window averages the peak away
-    (swing 1's elbow: median 2.63 against a true peak of 15.93). A raw
-    extremum would crown one noisy step; smoothing first is the check that the
-    peak has width — the smoothed value retains 82-88% of the raw extremum on
-    all three swings, where a one-step artefact would drop to about a third.
-
-    NOISE FLOOR, which the caller must not forget. The reference's own swing,
-    aligned against the reference, should read zero and does not: the residual
-    is the per-joint contact noise floor (config.CONTACT_NOISE_FLOOR_DEG,
-    measured by measure_noise_floor.py in the deployment image; about 0.7-1.8
-    deg since Day 16, and 7-8 deg before Day 14's adaptive filter). It
-    concentrates where the angle changes fastest, just after contact, and a
-    deviation below it says nothing. Reported alongside the value rather than
-    silently thresholded, because the floor is a property of THIS reference and
-    would have to be re-measured for another one.
-
-    Falls back to the path mean, and SAYS SO in the returned metadata, when the
-    reference carries no contact index or the path does not reach it. A silent
-    fallback would leave two different quantities sharing one field name.
-
-    Returns: (current_error dict, anchor metadata dict)
-    """
-    curve = error.get("deviation_curve") or {}
-    path = error.get("alignment_path") or []
-    contact = error.get("reference_contact_index")
-    n_samples = error.get("reference_n_samples")
-
-    def by_mean(reason):
-        values = {
-            joint: float(np.mean(series)) if series else 0.0
-            for joint, series in curve.items()
-        }
-        return values, {"anchor": "path_mean", "fallback_reason": reason}
-
-    if not curve or not path:
-        return by_mean("no deviation curve or alignment path")
-    if contact is None:
-        return by_mean("reference carries no contact_index")
-
-    # path entries are (user_index, reference_index); the reference side is
-    # what the contact index is expressed in.
-    reference_steps = [int(pair[1]) for pair in path]
-    if not (min(reference_steps) <= contact <= max(reference_steps)):
-        return by_mean(
-            f"contact sample {contact} outside the aligned reference range "
-            f"[{min(reference_steps)}, {max(reference_steps)}]"
-        )
-
-    half = 5
-    if n_samples:
-        half = max(1, int(round(CONTACT_WINDOW_FRACTION * n_samples)))
-
-    steps = [k for k, j in enumerate(reference_steps) if abs(j - contact) <= half]
-    if not steps:
-        # A reference sample can be skipped by the warping path, so an exact
-        # match is not guaranteed even when contact is inside the range.
-        steps = [min(range(len(reference_steps)),
-                     key=lambda k: abs(reference_steps[k] - contact))]
-
-    values = {}
-    peaks = {}
-    for joint, series in curve.items():
-        picked = [float(series[k]) for k in steps if k < len(series)]
-        if not picked:
-            values[joint] = 0.0
-            continue
-        value, offset = _signed_extremum(_smoothed(picked))
-        values[joint] = value
-        if offset is not None:
-            step = steps[offset]
-            peaks[joint] = {
-                "path_step": int(step),
-                "user_frame_offset": int(path[step][0]),
-                "reference_sample": int(reference_steps[step]),
-                # Unsmoothed value at the same step, so the report can show how
-                # much of the number came from the smoothing.
-                "raw": float(series[step]) if step < len(series) else None,
-            }
-
-    user_indices = [int(path[k][0]) for k in steps]
-    return values, {
-        "anchor": "contact",
-        "aggregation": f"signed extremum of a {CONTACT_SMOOTHING_STEPS}-step "
-                       f"moving average",
-        "reference_contact_index": int(contact),
-        "window_half_samples": int(half),
-        "path_steps": [int(steps[0]), int(steps[-1])],
-        "user_frame_offsets": [min(user_indices), max(user_indices)],
-        # Where each joint's extremum actually landed. A mis-anchored window is
-        # only detectable by comparing this against the swing's own peak_frame,
-        # so it has to be persisted rather than recomputed.
-        "peak_by_joint": peaks,
-    }
-
-
-def _check_anchor(anchor, true_contact_offset, kept_offsets, fps):
-    """
-    Compare where DTW put contact with where the swing says contact was, and
-    record the verdict on `anchor` (DEVLOG design gap 14).
-
-    DTW never sees where contact is; it aligns four angle curves. On a whole
-    swing that works well (within 0.5-3.5 frames on five swings of two clips).
-    On a swing whose takeback is truncated by the clip edge, the path shifts
-    and the window lands in the follow-through: IMG_7704 swing 0 was 46.5
-    frames late and still produced four confident recommendations. The
-    numbers needed to catch that were computed and printed by
-    check_control.py, and nothing acted on them.
-
-    true_contact_offset is the wrist-speed peak relative to the segment start,
-    which is what segments are built around. anchor["user_frame_offsets"] is in
-    DTW's DENSE index space, where frames with an unusable joint have been
-    dropped, so it is mapped back through kept_offsets before comparing.
-    Without that mapping the comparison is only right on clips that drop no
-    frames, which is exactly the kind of fallback that looks correct on the
-    one clip it was tested on.
-
-    Adds to anchor: true_contact_offset, anchor_centre_offset, drift_frames,
-    drift_seconds, max_drift_seconds and `reliable`. `reliable` is False only
-    when the drift was measured and exceeds the limit; when it cannot be
-    measured it is None, and nothing downstream suppresses on None.
-    """
-    anchor["max_drift_seconds"] = float(config.CONTACT_ANCHOR_MAX_DRIFT_SECONDS)
-    offsets = anchor.get("user_frame_offsets")
-    if (anchor.get("anchor") != "contact" or not offsets
-            or true_contact_offset is None or not fps):
-        anchor["reliable"] = None
-        return anchor
-
-    lo, hi = int(offsets[0]), int(offsets[1])
-    if kept_offsets:
-        if not (0 <= lo < len(kept_offsets) and 0 <= hi < len(kept_offsets)):
-            anchor["reliable"] = None
-            anchor["unreliable_reason"] = (
-                "anchor window outside the kept-frame mapping"
-            )
-            return anchor
-        lo, hi = int(kept_offsets[lo]), int(kept_offsets[hi])
-
-    centre = (lo + hi) / 2.0
-    drift_frames = abs(centre - float(true_contact_offset))
-    drift_seconds = drift_frames / float(fps)
-    anchor["true_contact_offset"] = int(true_contact_offset)
-    anchor["anchor_centre_offset"] = centre
-    anchor["drift_frames"] = drift_frames
-    anchor["drift_seconds"] = drift_seconds
-    anchor["reliable"] = bool(
-        drift_seconds <= config.CONTACT_ANCHOR_MAX_DRIFT_SECONDS
-    )
-    if not anchor["reliable"]:
-        anchor["unreliable_reason"] = (
-            f"the aligned contact window sits {drift_seconds:.2f} s from the "
-            f"swing's own contact (limit "
-            f"{config.CONTACT_ANCHOR_MAX_DRIFT_SECONDS:.2f} s)"
-        )
-    return anchor
-
-
-def _stage_controlling(error_analyses, fps, side="right",
-                       true_contact_offsets=None, kept_offsets=None):
-    """
-    MPC correction target generation, one solve per swing.
-
-    current_error is the deviation at the contact-aligned path window — see
-    _contact_error. This closes the half of DEVLOG design gap 1 that the
-    control stage depends on: the gate is still phase-blind, but the
-    controller is no longer averaging contact away.
-
-    fps is passed to SwingMPC even though the default (angle-unit) dynamics do
-    not use it, so that flipping dt_in_dynamics=True to reproduce pre-design-
-    gap-10 numbers needs no change at this call site.
-
-    true_contact_offsets / kept_offsets: per swing, in the same order, for the
-    contact-anchor drift check (_check_anchor). Optional so the debug scripts
-    that call this stage directly keep working; without them the drift is
-    recorded as unmeasured and nothing is suppressed.
-
-    Returns: list of control output dicts, one per swing, in the same order
-    as error_analyses.
-    """
-    import mpc_controller
-
-    mpc = mpc_controller.SwingMPC(dt=1.0 / fps if fps else 1.0 / 30)
-    outputs = []
-    for index, error in enumerate(error_analyses):
-        current_error, anchor = _contact_error(error, mpc.joints)
-        _check_anchor(
-            anchor,
-            true_contact_offsets[index] if true_contact_offsets else None,
-            kept_offsets[index] if kept_offsets else None,
-            fps,
-        )
-
-        # A joint in MPC_STATE_JOINTS that DTW excluded (joints_excluded —
-        # e.g. missing from the reference series) defaults to zero error
-        # rather than raising: a correct v1 recommendation for the OTHER
-        # joints is more useful than no recommendation at all.
-        for joint in mpc.joints:
-            current_error.setdefault(joint, 0.0)
-
-        plan = _solve_with_timeout(mpc, current_error)
-
-        outputs.append({
-            # Named first because it is what the rest of this dict means:
-            # a correction anchored at contact and one averaged over the whole
-            # path are different quantities.
-            "anchor": anchor,
-            "model": plan["model"],
-            "solver_ok": plan["solver_ok"],
-            "solver_message": plan["solver_message"],
-            "mpc_targets": {
-                joint: {
-                    "current_deviation": current_error[joint],
-                    # Degrees of joint angle, not degrees per frame: B = -I,
-                    # so applying this value changes the deviation by exactly
-                    # this value (mpc_controller, design gap 10).
-                    "recommended_correction": plan["correction"][joint],
-                    # True means the action is pinned at the bound and only
-                    # its SIGN is informative (design gap 9). The report must
-                    # present direction only for these.
-                    "saturated": plan["saturated"][joint],
-                    # The identity-swing residual for this joint AT THE TIME
-                    # OF ANALYSIS. Stored as a snapshot because the report is
-                    # derived at read time: scorer.classify_joint reads this
-                    # value, so a later recalibration does not silently
-                    # re-judge old results. The significance decision itself
-                    # is made only in scorer.classify_joint, never here.
-                    "noise_floor": scorer.noise_floor_for(joint),
-                }
-                for joint in mpc.joints
-            },
-            # Sorted by the size of the deviation rather than by the
-            # Q-weighted cost the solver actually minimises: this list is
-            # shown to a player, and "your biggest error" is the ordering a
-            # player can act on. Q's ordering is already visible in the
-            # correction magnitudes.
-            "priority": sorted(
-                mpc.joints, key=lambda j: abs(current_error[j]), reverse=True
-            ),
-            # README section 3.6 Layer 3's "predicted improvement curve if
-            # targets are followed". This is the MODEL's own rollout under the
-            # returned plan, so it is a statement about the controller, not a
-            # prediction about the athlete — under A = I, B = -I it necessarily
-            # reaches zero, which is a property of the linearisation and not
-            # evidence about anything.
-            "predicted_improvement": {
-                "per_joint": plan["predicted_error"],
-                "norm": [
-                    float(np.linalg.norm([step[j] for j in mpc.joints]))
-                    for step in plan["predicted_error"]
-                ],
-                "horizon": mpc.N,
-            },
-        })
-    return outputs
 
 
 # --------------------------------------------------------------------------
@@ -1009,7 +661,7 @@ def _run_pipeline_locked(task_id: str, stop_after: Optional[str] = None):
             true_contact_offsets.append(
                 None if peak is None else peak - segment[0]
             )
-        control_outputs = _stage_controlling(
+        control_outputs = swing_analysis.plan_corrections(
             error_analyses,
             meta["fps"],
             true_contact_offsets=true_contact_offsets,

@@ -82,7 +82,7 @@ entry.
 | 14 | **The contact anchor's landing point is never checked** | **Closed Day 16** — `pipeline._check_anchor`; a swing whose anchor drifts more than 0.15 s gets no score, no corrections and a neutral overlay |
 | 15 | `advisory_phases` declares a contract nothing reads | Open. Day 16 corrected the reference's own description of it; the field is still unread |
 | 16 | A `known_limitations` entry in the reference file is factually false | **Closed Day 16** — `build_reference.py` now writes the clip check's real verdict |
-| 17 | A joint missing from the reference enters MPC as ZERO deviation | Open |
+| 17 | A joint missing from the reference enters MPC as ZERO deviation | **Closed Day 18** — still solved at zero so the other joints get a plan, but listed in `anchor.excluded_joints`, marked `excluded` on its target, classified `unmeasured` / `joint_not_aligned`, and named as "Not assessed" in the report |
 | 18 | **`check_clip.py` and `check_gate.py` are imported by nothing** | **Closed Day 16** — `qualification.py` holds both verdicts; the pipeline rejects unusable uploads with a reason; the scripts only print |
 | 19 | `swing_count > 12` reports the wrong reason | **Closed Day 17** — `config.PAIRWISE_MAX_SWINGS` is read by both `pairwise_distances` and `score_video`, which now names the cap as the reason |
 | 20 | knee's contact excursions are single-frame dropout, invisible to the visibility gate | Open. Needs width-aware outlier rejection upstream of the filter |
@@ -3192,3 +3192,61 @@ Tested on copies, never on the live files:
 The local `backend/swingscore.db` matches `0001` and will be adopted on its
 first start. `db_backup/swingscore.db` predates the consent columns and would
 be refused; nothing opens it.
+
+---
+
+## Day 18 — Contact analysis gets a declared interface, and tests
+
+### Why
+
+`pipeline._contact_error`, `_check_anchor` and `_stage_controlling` were
+private, yet `measure_noise_floor.py` called `_contact_error` by name and
+three other modules described its output in comments. scorer, feedback and
+overlay each read `anchor.get("reliable") is False` from a bare dict, and the
+"each unordered pair once" rule for the pairwise matrix existed three times
+(pipeline, and twice in models). Same pattern as the recurring lesson "two
+modules holding different beliefs with nothing forcing agreement", one level
+up: not a constant, a piece of logic.
+
+### What moved
+
+- **`swing_analysis.py`**, pure: `locate_contact` (was `_contact_error`),
+  `check_anchor`, `plan_corrections` (was `_stage_controlling`),
+  `smoothed`, `signed_extremum`, `solve_with_timeout`. Docstrings carried
+  over. `pipeline.py` keeps stage order, persistence and the lock.
+- **`ContactAnchor`** dataclass. `to_dict()` writes exactly the old stored
+  shape (keys absent rather than null; `reliable` written only once checked),
+  so every stored result reads the same; `from_dict()` reads old rows, and
+  an empty anchor is never `unreliable`. Readers ask `.unreliable`.
+- **`scorer.unique_pairwise_distances`** replaces the three copies.
+- **Gap 17.** See the live list.
+- `measure_noise_floor.py` calls `swing_analysis.locate_contact`; comments
+  elsewhere renamed.
+
+### Tests (first in the project)
+
+`backend/tests/`, pytest, `requirements-dev.txt`; excluded from the image.
+27 tests, under a second, no video or MediaPipe:
+
+- **Golden.** `tests/fixtures/img7718_linux_result.json` is the Day 17 image
+  regression's `result.json`. The test re-runs `plan_corrections`,
+  `score_swing` and `build_swing_feedback` from its stored inputs and requires
+  the stored outputs back, key for key. Ran against the OLD pipeline code
+  first (passes), then against the refactor (passes). Anchors and scores are
+  exact; MPC floats differ by up to 1e-5 deg between scipy 1.15 and the
+  image's 1.17, so floats compare at 1e-4.
+- **Mutation check.** Replacing the signed extremum with an absolute one
+  fails the golden test at swing 0's elbow (-1.52 vs +1.52). The net catches
+  the kind of change it exists for.
+- **Synthetic.** Bipolar curve (mean cancels, contact survives), one-step
+  spike kept at a third, both fallbacks name their reason, dense-to-frame
+  mapping in the drift check, unmeasurable drift suppresses nothing, anchor
+  round trip, the verdict ladder, reference swing not relabelling an
+  unmeasured joint, gaps 19 and 22.
+
+A change MEANT to move a number regenerates the fixture from an image run;
+the fixture diff is then the review.
+
+Noticed, not changed: `check_control.py` prints its own verdict words
+("clear of noise", "below floor") from its own ratio test rather than calling
+`scorer.classify_joint`. A diagnostic, but it can disagree with the report.

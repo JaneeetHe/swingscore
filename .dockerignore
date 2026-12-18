@@ -21,6 +21,8 @@ backend/*.db
 backend/*.db-*
 backend/result*.json
 backend/reference/*.bak
+backend/tests/
+backend/requirements-dev.txt
 
 # Footage and notebooks are development material, not runtime
 *.mov

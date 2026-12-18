@@ -1,0 +1,5 @@
+# Development and test dependencies, on top of the runtime ones.
+# Install: pip install -r backend/requirements-dev.txt
+# Run, from backend/: python -m pytest
+-r requirements.txt
+pytest==9.2.0
